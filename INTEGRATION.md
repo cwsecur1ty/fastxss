@@ -18,6 +18,7 @@ fastxss -t https://target.com --output-format json -o results.json --quiet
 |------|---------|
 | `0` | No vulnerabilities found |
 | `1` | One or more vulnerabilities found |
+| `2` | Invalid arguments, or a credential or `--header` that can't be used. Nothing was sent |
 
 ```bash
 fastxss -t https://target.com --output-format json --quiet
@@ -133,18 +134,55 @@ fastxss -t https://target.com \
 
 ## Authentication Passthrough
 
-Pass authentication context from the calling tool:
+Pass authentication context from the calling tool. Pass credentials through a file or the environment, not on the command line, where other local users can read them in the process list.
 
 ```bash
-# Cookie-based auth
-fastxss -t https://target.com --cookie "session=abc123; token=xyz" --quiet
+# Cookie from a file (on Unix it must be mode 0600 or stricter, or FastXSS refuses it)
+fastxss -t https://example.com --cookie-file /run/scan/cookie --quiet
 
-# Bearer token (API)
-fastxss -t https://target.com --bearer-token "eyJhbGciOi..." --quiet
+# Bearer token from the environment
+FASTXSS_BEARER_TOKEN="$TOKEN" fastxss -t https://example.com --quiet
 
-# Custom headers
-fastxss -t https://target.com --headers "X-API-Key: secret123" --quiet
+# Custom headers: one per --header, never split on commas
+fastxss -t https://example.com \
+  --header "User-Agent: Example/1.0 (compatible, +https://example.com/scanner)" \
+  --header "X-Run-Token: run-1234" \
+  --quiet
 ```
+
+### Credential sources
+
+| Credential | Flag (discouraged) | File | Environment variable |
+|------------|--------------------|------|----------------------|
+| Cookie header value | `--cookie <STRING>` | `--cookie-file <PATH>` | `FASTXSS_COOKIE` |
+| Bearer token (sent as `Authorization: Bearer <token>`) | `--bearer-token <TOKEN>` | `--bearer-token-file <PATH>` | `FASTXSS_BEARER_TOKEN` |
+
+- **Precedence:** the flag, then the file, then the environment variable. A flag and its file can't be given together (exit `2`). An empty variable counts as unset.
+- **File permissions:** on Linux and macOS a credential file must be mode `0600` or stricter (`0400`). A file with any group or other permission, or the execute bit, is refused (exit `2`). The mode is checked on the opened file. On Windows the permissions aren't checked, because NTFS uses ACLs rather than mode bits: keep the file somewhere only the scanning account can read.
+- **Contents:** one line. Surrounding whitespace and a trailing newline are removed. A line break inside the value, or a character an HTTP header can't carry, is refused (exit `2`). Files over 64 KiB are refused.
+- **Errors** name the flag, file or variable, never the value.
+- `--cookie` and `--bearer-token` still work as before.
+
+### Headers
+
+- `--header "Name: value"` sets one header and is never split, so the value may contain commas (a browser User-Agent, an `Accept` list). Repeat it for more headers. A malformed `--header` exits with code `2`, and the message gives its position, not its value.
+- `--headers "A: 1,B: 2"` works as before: it is split on every comma, so it can't carry a value that contains one.
+- When the same header is set more than once, the later source wins, in this order: `--headers`, `--header` (in order), the cookie, the bearer token. A `User-Agent` header replaces FastXSS's built-in one.
+
+---
+
+## Payload Hosts (`--oast-domain`)
+
+FastXSS payloads never name a real third-party domain. A stored payload can stay in the target's data after the scan and load in a real visitor's browser, so any host a payload names is one you control or one that can't resolve:
+
+- Payloads that load an external resource (for example the stored `<script src=//…>` payload) name `<canary>.<oast-domain>`. Use `--oast-domain` to give your own callback (OAST) server's domain. The canary label lets you match a callback to the injection that caused it.
+- Without `--oast-domain`, they name `<canary>.fastxss.invalid`.
+- Payloads that are only checked for reflection always name `fastxss.invalid`.
+- `.invalid` is a reserved top-level domain (RFC 2606) that never resolves, so a browser that renders such a payload makes no request.
+
+`--oast-domain` takes a domain name only: no scheme, port, path or IP address. FastXSS doesn't poll the OAST server; correlate callbacks on the server's side using the canary. A custom `--wordlist` can use the `{{OAST}}` placeholder, alongside `{{CANARY}}`.
+
+Blind XSS payloads are separate: they call back to FastXSS's own callback server (`--callback-host`, `--callback-port`).
 
 ---
 
@@ -240,10 +278,11 @@ Self-contained dark-themed HTML with severity stats and expandable evidence.
 ## Typical Integration Pattern
 
 ```python
+import os
 import subprocess
 import json
 
-def run_fastxss(target, urls=None, forms=None, cookie=None):
+def run_fastxss(target, urls=None, forms=None, cookie=None, user_agent=None, oast_domain=None):
     cmd = [
         "fastxss",
         "-t", target,
@@ -258,10 +297,19 @@ def run_fastxss(target, urls=None, forms=None, cookie=None):
         cmd += ["--urls-file", urls, "--no-crawl"]
     if forms:
         cmd += ["--forms-file", forms]
-    if cookie:
-        cmd += ["--cookie", cookie]
+    if user_agent:
+        cmd += ["--header", f"User-Agent: {user_agent}"]  # commas are fine
+    if oast_domain:
+        cmd += ["--oast-domain", oast_domain]
 
-    result = subprocess.run(cmd, capture_output=True, text=True)
+    # Credentials go through the environment, not the command line.
+    env = dict(os.environ)
+    if cookie:
+        env["FASTXSS_COOKIE"] = cookie
+
+    result = subprocess.run(cmd, capture_output=True, text=True, env=env)
+    if result.returncode == 2:
+        raise ValueError(result.stderr.strip())  # bad arguments; nothing was sent
 
     findings = []
     try:

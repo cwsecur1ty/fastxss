@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::HeaderMap;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::Duration;
@@ -34,31 +34,14 @@ impl HttpClient {
             builder = builder.proxy(proxy);
         }
 
-        let mut default_headers = HeaderMap::new();
-        for header_str in &config.headers {
-            if let Some((key, value)) = header_str.split_once(':') {
-                let name = HeaderName::from_bytes(key.trim().as_bytes())
-                    .context("Invalid header name")?;
-                let val = HeaderValue::from_str(value.trim())
-                    .context("Invalid header value")?;
-                default_headers.insert(name, val);
-            }
-        }
-
-        if let Some(ref cookie) = config.cookie {
-            default_headers.insert(
-                reqwest::header::COOKIE,
-                HeaderValue::from_str(cookie).context("Invalid cookie value")?,
-            );
-        }
-
-        if let Some(ref token) = config.bearer_token {
-            default_headers.insert(
-                reqwest::header::AUTHORIZATION,
-                HeaderValue::from_str(&format!("Bearer {}", token))
-                    .context("Invalid bearer token")?,
-            );
-        }
+        // --headers, then --header, then the cookie and bearer token (see
+        // http::headers). These replace the built-in User-Agent above.
+        let default_headers = crate::http::headers::default_headers(
+            &config.headers,
+            &config.header,
+            config.cookie.as_deref(),
+            config.bearer_token.as_deref(),
+        )?;
 
         if !default_headers.is_empty() {
             builder = builder.default_headers(default_headers);
