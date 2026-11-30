@@ -1,0 +1,36 @@
+# Licence policy for FastXSS's dependencies. It mirrors Kanine's L-1 policy
+# (decided by Cameron, 2026-11-27): Kanine builds FastXSS into its backend
+# image and runs the same check, with the same allow-list, in its own CI
+# (Kanine's .github/fastxss-deny.toml). The [graph] and [licenses] sections
+# below are identical to Kanine's file.
+#
+# CI (.github/workflows/ci.yml, the "Licences (cargo-deny)" job) runs
+# `cargo deny --locked check licenses` with this file. Any crate whose licence
+# expression can't be satisfied from this list fails the job. FastXSS's own
+# licence is the `license` field in Cargo.toml; the same job fails if that
+# field is missing.
+#
+# The allow-list is Cameron's decision. Don't widen it, or add exceptions or
+# clarifications, without a recorded decision, and keep it identical to
+# Kanine's copy.
+
+[graph]
+# The image builds FastXSS for Linux only (rust:*-slim-trixie, x86_64), with
+# default features. Dev-dependencies never reach the binary.
+targets = ["x86_64-unknown-linux-gnu"]
+exclude-dev = true
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "Zlib",
+    "MPL-2.0",
+]
+confidence-threshold = 0.93
+unused-allowed-license = "allow"
