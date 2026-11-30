@@ -19,13 +19,23 @@ pub enum OutputFormat {
   fastxss -t https://example.com --disable-dom --disable-blind  Reflected only (fast)
   fastxss -t https://example.com --test-apis --test-graphql   Include API scanning
   fastxss -t https://example.com --output-format html -o report.html
-  fastxss -t https://example.com --cookie \"session=abc123\"
+  fastxss -t https://example.com --cookie-file ./cookie.txt   (file mode 0600)
+  FASTXSS_BEARER_TOKEN=... fastxss -t https://api.example.com
+  fastxss -t https://example.com --header \"User-Agent: Example/1.0 (compatible, +https://example.com/scanner)\"
+  fastxss -t https://example.com --oast-domain oast.example.com
   fastxss -t https://example.com --auth-url https://example.com/login --auth-user admin --auth-pass secret
   fastxss -t https://example.com --proxy http://127.0.0.1:8080 --insecure
 
   \x1b[1mIntegration (subprocess mode):\x1b[0m
   fastxss -t https://example.com --urls-file urls.txt --no-crawl --output-format json -o results.json --quiet
-  fastxss -t https://example.com --urls-file urls.txt --forms-file forms.json --no-crawl --output-format json --quiet"
+  fastxss -t https://example.com --urls-file urls.txt --forms-file forms.json --no-crawl --output-format json --quiet
+
+  \x1b[1mCredentials:\x1b[0m
+  The cookie and bearer token are taken from the first of: --cookie / --bearer-token,
+  --cookie-file / --bearer-token-file, the FASTXSS_COOKIE / FASTXSS_BEARER_TOKEN
+  environment variables. Prefer a file or the environment: other local users can
+  read command-line arguments. On Unix a credential file must be mode 0600 or
+  stricter, or it is refused; on Windows its permissions aren't checked."
 )]
 pub struct Config {
     // ── Target ──────────────────────────────────────────────
@@ -104,13 +114,27 @@ pub struct Config {
     #[arg(long, help_heading = "Authentication")]
     pub auth_pass: Option<String>,
 
-    /// Bearer token (adds Authorization header)
-    #[arg(long, help_heading = "Authentication")]
+    /// Bearer token (adds Authorization header). Discouraged: visible to other
+    /// local users; use --bearer-token-file or FASTXSS_BEARER_TOKEN
+    #[arg(
+        long,
+        help_heading = "Authentication",
+        conflicts_with = "bearer_token_file"
+    )]
     pub bearer_token: Option<String>,
 
-    /// Cookie string to include
-    #[arg(long, help_heading = "Authentication")]
+    /// Read the bearer token from a file (Unix: mode 0600 or stricter)
+    #[arg(long, value_name = "PATH", help_heading = "Authentication")]
+    pub bearer_token_file: Option<PathBuf>,
+
+    /// Cookie string to include. Discouraged: visible to other local users;
+    /// use --cookie-file or FASTXSS_COOKIE
+    #[arg(long, help_heading = "Authentication", conflicts_with = "cookie_file")]
     pub cookie: Option<String>,
+
+    /// Read the cookie string from a file (Unix: mode 0600 or stricter)
+    #[arg(long, value_name = "PATH", help_heading = "Authentication")]
+    pub cookie_file: Option<PathBuf>,
 
     // ── Scanner Modules ─────────────────────────────────────
     /// Skip DOM-based XSS (no headless browser)
@@ -167,9 +191,26 @@ pub struct Config {
     #[arg(long, help_heading = "Advanced")]
     pub proxy: Option<String>,
 
-    /// Custom headers ("Key: Value", comma-separated)
+    /// Custom headers ("Key: Value", comma-separated). Split on every comma, so
+    /// a value can't contain one; use --header for that
     #[arg(long, value_delimiter = ',', help_heading = "Advanced")]
     pub headers: Vec<String>,
+
+    /// One custom header, "Name: value" (repeatable). Never split, so the value
+    /// may contain commas. Overrides a --headers entry with the same name
+    #[arg(long, value_name = "NAME: VALUE", help_heading = "Advanced")]
+    pub header: Vec<String>,
+
+    /// Your callback (OAST) domain. Payloads that load an external resource
+    /// point at <canary>.<domain>; without it they use fastxss.invalid, which
+    /// never resolves
+    #[arg(
+        long,
+        value_name = "DOMAIN",
+        value_parser = crate::payloads::host::parse_oast_domain,
+        help_heading = "Advanced"
+    )]
+    pub oast_domain: Option<String>,
 
     /// Custom XSS payload wordlist
     #[arg(long, help_heading = "Advanced")]

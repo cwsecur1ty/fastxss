@@ -2,11 +2,15 @@ use rand::Rng;
 use std::path::Path;
 
 use crate::payloads::encoder::{self, EncodingType};
+use crate::payloads::host::{DEFAULT_PAYLOAD_HOST, OAST_PLACEHOLDER};
 use crate::payloads::store::PayloadStore;
 use crate::scanner::traits::HtmlContext;
 
 pub struct PayloadEngine {
     store: PayloadStore,
+    /// Replaces `{{OAST}}` in payloads: `--oast-domain`, or
+    /// `DEFAULT_PAYLOAD_HOST` without one (see `payloads::host`).
+    payload_host: String,
 }
 
 #[derive(Debug, Clone)]
@@ -18,10 +22,23 @@ pub struct GeneratedPayload {
 }
 
 impl PayloadEngine {
-    pub fn new(custom_wordlist: Option<&Path>) -> Self {
+    pub fn new(custom_wordlist: Option<&Path>, oast_domain: Option<&str>) -> Self {
         Self {
             store: PayloadStore::load(custom_wordlist),
+            payload_host: oast_domain.unwrap_or(DEFAULT_PAYLOAD_HOST).to_string(),
         }
+    }
+
+    /// The host that `{{OAST}}` becomes in this engine's payloads.
+    pub fn payload_host(&self) -> &str {
+        &self.payload_host
+    }
+
+    /// Fills a payload template's placeholders.
+    fn fill(&self, template: &str, canary: &str) -> String {
+        template
+            .replace(OAST_PLACEHOLDER, &self.payload_host)
+            .replace("{{CANARY}}", canary)
     }
 
     pub fn generate_canary() -> String {
@@ -52,7 +69,7 @@ impl PayloadEngine {
             .iter()
             .map(|p| {
                 let canary = Self::generate_canary();
-                let with_canary = p.replace("{{CANARY}}", &canary);
+                let with_canary = self.fill(p, &canary);
                 GeneratedPayload {
                     canary,
                     payload: with_canary.clone(),
@@ -83,7 +100,7 @@ impl PayloadEngine {
             .into_iter()
             .map(|p| {
                 let canary = Self::generate_canary();
-                let payload = p.replace("{{CANARY}}", &canary);
+                let payload = self.fill(p, &canary);
                 GeneratedPayload {
                     canary,
                     payload: payload.clone(),
@@ -100,9 +117,7 @@ impl PayloadEngine {
             .into_iter()
             .map(|p| {
                 let canary = Self::generate_canary();
-                let payload = p
-                    .replace("{{CALLBACK}}", callback_url)
-                    .replace("{{CANARY}}", &canary);
+                let payload = self.fill(&p.replace("{{CALLBACK}}", callback_url), &canary);
                 GeneratedPayload {
                     canary,
                     payload: payload.clone(),
@@ -199,7 +214,7 @@ impl PayloadEngine {
             .into_iter()
             .map(|p| {
                 let canary = Self::generate_canary();
-                let payload = p.replace("{{CANARY}}", &canary);
+                let payload = self.fill(p, &canary);
                 GeneratedPayload {
                     canary,
                     payload: payload.clone(),
@@ -217,7 +232,7 @@ impl PayloadEngine {
             .into_iter()
             .map(|p| {
                 let canary = Self::generate_canary();
-                let payload = p.replace("{{CANARY}}", &canary);
+                let payload = self.fill(p, &canary);
                 GeneratedPayload {
                     canary,
                     payload: payload.clone(),
@@ -237,7 +252,7 @@ impl PayloadEngine {
         // Take top 10 payloads, apply each chain
         for payload in base.iter().take(10) {
             let canary = Self::generate_canary();
-            let with_canary = payload.replace("{{CANARY}}", &canary);
+            let with_canary = self.fill(payload, &canary);
 
             for chain in &chains {
                 let encoded = chain.apply(&with_canary);
@@ -259,7 +274,7 @@ impl PayloadEngine {
 
         for payload in base_payloads {
             let canary = Self::generate_canary();
-            let with_canary = payload.replace("{{CANARY}}", &canary);
+            let with_canary = self.fill(payload, &canary);
 
             for &encoding in &encodings {
                 let encoded = encoder::apply_encoding(&with_canary, encoding);
@@ -273,5 +288,154 @@ impl PayloadEngine {
         }
 
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use regex::Regex;
+
+    const OAST: &str = "oast.example.com";
+
+    /// Hosts a payload names after `//` (URLs and scheme-relative URLs). An
+    /// XML namespace identifier (`xmlns="http://…"`) is skipped: browsers
+    /// never fetch it.
+    fn hosts_in(payload: &str) -> Vec<String> {
+        let re = Regex::new(r"//([A-Za-z0-9.\-]+)").unwrap();
+        re.captures_iter(payload)
+            .filter_map(|c| {
+                let m = c.get(1).unwrap();
+                let before = &payload[..c.get(0).unwrap().start()];
+                let namespace =
+                    before.ends_with("xmlns=\"http:") || before.ends_with("xmlns='http:");
+                let host = m.as_str().to_ascii_lowercase();
+                (host.contains('.') && !namespace).then_some(host)
+            })
+            .collect()
+    }
+
+    /// Every built-in payload template, filled by `engine`.
+    fn all_filled(engine: &PayloadEngine) -> Vec<(&'static str, String)> {
+        let s = &engine.store;
+        let sets: [(&'static str, &Vec<String>); 7] = [
+            ("reflected", &s.reflected),
+            ("stored", &s.stored),
+            ("dom", &s.dom),
+            ("blind", &s.blind),
+            ("polyglot", &s.polyglot),
+            ("waf_bypass", &s.waf_bypass),
+            ("mxss", &s.mxss),
+        ];
+        let mut out = Vec::new();
+        for (name, set) in sets {
+            for template in set {
+                // Blind payloads take the operator's own callback URL.
+                let t = template.replace("{{CALLBACK}}", "http://callback.invalid:8844");
+                out.push((name, engine.fill(&t, "fxsstest0001")));
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn hosts_in_finds_urls_and_skips_namespaces() {
+        assert_eq!(
+            hosts_in("<script src=//a.example.com></script>"),
+            vec!["a.example.com"]
+        );
+        assert_eq!(
+            hosts_in("fetch('https://b.example.org/x')"),
+            vec!["b.example.org"]
+        );
+        assert!(hosts_in(r#"<svg xmlns="http://www.w3.org/2000/svg">"#).is_empty());
+        assert!(hosts_in("alert(1)//").is_empty());
+    }
+
+    #[test]
+    fn built_in_payloads_name_only_invalid_hosts_by_default() {
+        let engine = PayloadEngine::new(None, None);
+        assert_eq!(engine.payload_host(), DEFAULT_PAYLOAD_HOST);
+        let mut external = 0;
+        for (set, payload) in all_filled(&engine) {
+            for placeholder in [OAST_PLACEHOLDER, "{{CANARY}}", "{{CALLBACK}}"] {
+                assert!(
+                    !payload.contains(placeholder),
+                    "{set}: {placeholder} left in {payload}"
+                );
+            }
+            for host in hosts_in(&payload) {
+                assert!(host.ends_with(".invalid"), "{set}: {payload} names {host}");
+                external += 1;
+            }
+        }
+        // The external-resource payloads are still there, just harmless.
+        assert!(external > 0);
+    }
+
+    #[test]
+    fn no_payload_names_a_registrable_example_domain_from_before() {
+        let engine = PayloadEngine::new(None, Some(OAST));
+        for (set, payload) in all_filled(&engine) {
+            for old in ["evil.com", "attacker.com"] {
+                assert!(!payload.contains(old), "{set}: {payload}");
+            }
+        }
+    }
+
+    #[test]
+    fn oast_domain_is_used_where_a_payload_loads_a_resource() {
+        let engine = PayloadEngine::new(None, Some(OAST));
+        let mut oast_hosts = 0;
+        for (set, payload) in all_filled(&engine) {
+            for host in hosts_in(&payload) {
+                let ok = host.ends_with(".invalid") || host.ends_with(&format!(".{OAST}"));
+                assert!(ok, "{set}: {payload} names {host}");
+                if host.ends_with(OAST) {
+                    // Only payloads that can persist use the callback domain;
+                    // reflection-only payloads keep .invalid.
+                    assert_ne!(set, "reflected", "{payload}");
+                    assert_eq!(host, format!("fxsstest0001.{OAST}"));
+                    oast_hosts += 1;
+                }
+            }
+        }
+        assert!(oast_hosts > 0);
+    }
+
+    #[test]
+    fn stored_scan_sends_the_external_script_payload_with_its_canary() {
+        let engine = PayloadEngine::new(None, Some(OAST));
+        let found = engine
+            .stored_payloads(None)
+            .into_iter()
+            .any(|gp| gp.raw_payload == format!("<script src=//{}.{OAST}></script>", gp.canary));
+        assert!(found);
+
+        let engine = PayloadEngine::new(None, None);
+        let found = engine.stored_payloads(None).into_iter().any(|gp| {
+            gp.raw_payload
+                == format!(
+                    "<script src=//{}.{DEFAULT_PAYLOAD_HOST}></script>",
+                    gp.canary
+                )
+        });
+        assert!(found);
+    }
+
+    #[test]
+    fn custom_wordlist_can_use_the_oast_placeholder() {
+        let dir = std::env::temp_dir().join(format!("fastxss-wordlist-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("custom.txt");
+        std::fs::write(&path, "# comment\n<img src=//{{OAST}}/{{CANARY}}.png>\n").unwrap();
+
+        let engine = PayloadEngine::new(Some(&path), Some(OAST));
+        let found = engine
+            .dom_payloads()
+            .into_iter()
+            .any(|gp| gp.payload == format!("<img src=//{OAST}/{}.png>", gp.canary));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(found);
     }
 }

@@ -3,6 +3,7 @@
 mod callback;
 mod config;
 mod crawler;
+mod credentials;
 mod http;
 mod payloads;
 mod reporter;
@@ -39,7 +40,21 @@ use crate::scanner::waf::WafDetector;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let config = Config::parse();
+    let mut config = Config::parse();
+
+    // Load the cookie and bearer token from their file or environment
+    // variable, and check every --header, before anything is sent. A problem
+    // here is a usage error: exit 2, as clap's own errors do, never 1 (which
+    // means "findings").
+    if let Err(e) = credentials::resolve(&mut config, &|name| std::env::var_os(name))
+        .map_err(|e| e.to_string())
+        .and_then(|()| {
+            crate::http::headers::check_header_args(&config.header).map_err(|e| e.to_string())
+        })
+    {
+        eprintln!("error: {e}");
+        std::process::exit(2);
+    }
 
     // Setup logging - filter out noisy chromiumoxide messages
     let filter = match config.verbose {
@@ -98,6 +113,7 @@ async fn main() -> Result<()> {
     // Build payload engine
     let payload_engine = Arc::new(PayloadEngine::new(
         config.wordlist.as_deref(),
+        config.oast_domain.as_deref(),
     ));
 
     // Channels for findings
@@ -194,8 +210,10 @@ async fn main() -> Result<()> {
     let crawler_config = config.clone();
     let crawler_client = http_client.clone();
     let crawler_handle = if config.no_crawl {
-        // No-crawl mode: feed URLs from file or just the target
-        let tx = crawl_tx.clone();
+        // No-crawl mode: feed URLs from file or just the target. The sender is
+        // moved, not cloned, so the scan loop sees the channel close once the
+        // feeder is done; a clone left in this scope meant it never exited.
+        let tx = crawl_tx;
         let client = crawler_client.clone();
         let external_forms = external_forms.clone();
         tokio::spawn(async move {

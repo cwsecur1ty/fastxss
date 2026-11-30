@@ -45,6 +45,8 @@ Key types in `scanner/traits.rs`: `CrawlResult`, `InjectionPoint` (+ `ParamLocat
 
 `payloads/engine.rs` (`PayloadEngine`) is the single source of payloads. It loads per-category lists (`payloads/*.txt` — `reflected.txt`, `stored.txt`, `dom.txt`, `blind.txt`, `polyglot.txt`, `waf_bypass.txt`, `mxss.txt`, `crlf.txt`) and selects from them based on the detected `HtmlContext`. `--wordlist` overrides the built-in reflected list. When adding or editing categories, mirror the change in both the category text file and any code that indexes into the engine.
 
+Payloads never name a real third-party domain (`payloads/host.rs`). A payload that loads an external resource uses `{{CANARY}}.{{OAST}}` as its host; `PayloadEngine::fill` turns `{{OAST}}` into `--oast-domain`, or `fastxss.invalid` without one. A payload that is only checked for reflection names `fastxss.invalid` directly. The tests in `payloads/engine.rs` fail if a built-in payload names any other host.
+
 ### HTTP / session / rate limit
 
 `http/client.rs` wraps `reqwest` with retry (exponential backoff on 429/5xx up to `--max-retries`), gzip/brotli, cookies, SOCKS proxy, and TLS skip via `--insecure`. `http/rate_limiter.rs` uses `governor` for global RPS. `http/session.rs::SessionManager` handles CSRF-aware form login at startup and then the shared cookie jar carries auth for the whole scan.
@@ -55,7 +57,9 @@ Key types in `scanner/traits.rs`: `CrawlResult`, `InjectionPoint` (+ `ParamLocat
 
 ## Integration contract (do not break casually)
 
-- Exit codes: `0` = clean, `1` = findings, `130` = Ctrl+C. Integrators script on these.
+- Exit codes: `0` = clean, `1` = findings, `2` = invalid arguments, credentials or `--header` (nothing sent), `130` = Ctrl+C. Integrators script on these.
+- Credentials: the cookie and bearer token come from the flag, else `--cookie-file` / `--bearer-token-file` (Unix: mode 0600 or stricter, else refused), else `FASTXSS_COOKIE` / `FASTXSS_BEARER_TOKEN` (`credentials.rs`). Error messages never include a credential or header value.
+- Headers: `--header` is one header per flag and never split; `--headers` keeps its comma splitting for compatibility (`http/headers.rs`).
 - `--quiet` must suppress banner, colors, and all non-finding stdout chatter.
 - `--urls-file` + `--no-crawl` and `--forms-file` are the documented injection points for external crawlers. `FormData` / `FormField` JSON shapes are documented in `INTEGRATION.md` and must stay in sync with the `serde::Deserialize` impls in `scanner/traits.rs`.
 - `--json-stream <path>` writes JSONL in real time and is expected to be tail-followable.

