@@ -210,8 +210,10 @@ async fn main() -> Result<()> {
     let crawler_config = config.clone();
     let crawler_client = http_client.clone();
     let crawler_handle = if config.no_crawl {
-        // No-crawl mode: feed URLs from file or just the target
-        let tx = crawl_tx.clone();
+        // No-crawl mode: feed URLs from file or just the target. The sender is
+        // moved, not cloned, so the scan loop sees the channel close once the
+        // feeder is done; a clone left in this scope meant it never exited.
+        let tx = crawl_tx;
         let client = crawler_client.clone();
         let external_forms = external_forms.clone();
         tokio::spawn(async move {
