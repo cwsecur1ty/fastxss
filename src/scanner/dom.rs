@@ -169,6 +169,12 @@ const SINK_HOOK_SCRIPT_TEMPLATE: &str = r#"
 })();
 "#;
 
+/// The sink-hook script for `canary_prefix` (already validated as
+/// `[a-z][a-z0-9]*`, so it is safe inside a JavaScript regex literal).
+pub fn sink_hook_script(canary_prefix: &str) -> String {
+    SINK_HOOK_SCRIPT_TEMPLATE.replace("{PFX}", canary_prefix)
+}
+
 pub struct DomScanner {
     browser: Option<Browser>,
     handler_handle: Option<JoinHandle<()>>,
@@ -180,7 +186,7 @@ pub struct DomScanner {
 
 impl DomScanner {
     pub async fn new(canary_prefix: &str) -> Self {
-        let sink_script = SINK_HOOK_SCRIPT_TEMPLATE.replace("{PFX}", canary_prefix);
+        let sink_script = sink_hook_script(canary_prefix);
         match launch_browser().await {
             Ok((browser, handler_handle, user_data_dir)) => Self {
                 browser: Some(browser),
@@ -650,5 +656,20 @@ fn truncate(s: &str, max: usize) -> &str {
         s
     } else {
         &s[..max]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sink_matcher_uses_the_canary_prefix() {
+        let script = sink_hook_script("i7b7da811");
+        assert!(!script.contains("{PFX}"));
+        assert!(!script.contains("fxss[a-z0-9]"), "default-prefix matcher left");
+        let matchers = script.matches("/i7b7da811[a-z0-9]{8}/").count();
+        assert_eq!(matchers, SINK_HOOK_SCRIPT_TEMPLATE.matches("{PFX}").count());
+        assert!(matchers >= 10, "{matchers}");
     }
 }

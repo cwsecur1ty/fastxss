@@ -182,7 +182,7 @@ FastXSS payloads never name a real third-party domain. A stored payload can stay
 
 `--oast-domain` takes a domain name only: no scheme, port, path or IP address. FastXSS doesn't poll the OAST server; correlate callbacks on the server's side using the canary. A custom `--wordlist` can use the `{{OAST}}` placeholder, alongside `{{CANARY}}`.
 
-Blind XSS payloads are separate: they call back to FastXSS's own callback server (`--callback-host`, `--callback-port`).
+Blind XSS payloads use the same scheme when `--oast-domain` is given: they call `<canary>.<oast-domain>`, no local listener starts, and every blind injection is listed in the report's `blind_injections` (below). Without `--oast-domain` they call FastXSS's own listener, which binds `127.0.0.1` only (`--callback-host`, `--callback-port`).
 
 ---
 
@@ -244,9 +244,9 @@ The report is a JSON object with two top-level arrays: `findings` and `blind_inj
 | Field | Type | Description |
 |-------|------|-------------|
 | `canary` | string | The canary embedded in the payload; the callback carries it back. Unique per injection |
-| `url` | string | Where the payload was injected |
-| `injection_point` | string | The parameter or form-field name (`Header` for a header injection) |
-| `location` | string | `Query`, `Body`, or `Header` |
+| `url` | string | Where the payload was injected: the form's action, or the page URL for a query-parameter or header injection |
+| `injection_point` | string | The parameter, form-field or header name |
+| `location` | string | `Query` (query parameter, or a field of a GET form), `Body` (a field of a POST form), or `Header` |
 | `method` | string | The HTTP method the injection used |
 | `payload_host` | string | The host the payload calls back to: `<canary>.<oast-domain>` with `--oast-domain`, else the listener host |
 

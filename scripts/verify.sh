@@ -24,8 +24,10 @@ set -u
 # ── Pins (match .github/workflows/ci.yml) ────────────────────────────────
 # The toolchain Kanine builds FastXSS with (backend/Dockerfile RUST_VERSION).
 RUST_IMAGE_TAG="rust:1.99.1-slim-trixie"
-# Pin by digest too, so a moved tag can't change the toolchain. Leave empty
-# to use the tag alone. (linux/amd64; `docker buildx imagetools inspect`.)
+# Pin by digest too, so a moved tag can't change the toolchain: the
+# multi-platform index digest of the tag, from
+# `docker buildx imagetools inspect rust:1.99.1-slim-trixie`. Set it empty to
+# use the tag alone.
 RUST_IMAGE_DIGEST="sha256:f6c4a35d21dbb3c89d7a8d056c193e94fc09037f2b58dd858b09c39a47dd02d7"
 # cargo-deny, as CI installs it (the licences job).
 CARGO_DENY_VERSION="0.20.2"
@@ -57,7 +59,7 @@ esac
 docker() { MSYS_NO_PATHCONV=1 command docker "$@"; }
 
 RUST_IMAGE="$RUST_IMAGE_TAG"
-if [[ "$RUST_IMAGE_DIGEST" != "sha256:__RUST_IMAGE_DIGEST__" ]]; then
+if [[ -n "$RUST_IMAGE_DIGEST" ]]; then
     RUST_IMAGE="${RUST_IMAGE_TAG%%:*}@${RUST_IMAGE_DIGEST}"
 fi
 

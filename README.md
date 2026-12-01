@@ -141,7 +141,7 @@ A flag and its file can't be given together. Surrounding whitespace, including a
 | `--wordlist <PATH>` | Custom XSS payload wordlist |
 | `--param-wordlist <PATH>` | Parameter mining wordlist |
 | `--callback-host <HOST>` | Payload host for the built-in blind listener (default: `127.0.0.1`). The listener itself always binds `127.0.0.1` |
-| `--callback-port <PORT>` | Built-in blind listener port (default: 8844) |
+| `--callback-port <PORT>` | Built-in blind listener port (default: 8844; `0` picks a free port) |
 | `--insecure` | Accept invalid TLS certs |
 
 **Payload hosts.** Payloads never name a real third-party domain: a stored payload can stay in the target's data after the scan and load in a real visitor's browser. Payloads that load an external resource (such as `<script src=//…>`) name `<canary>.<oast-domain>`, so a callback can be matched to the injection that caused it. Without `--oast-domain` they name `<canary>.fastxss.invalid`. Payloads that are only checked for reflection always use `fastxss.invalid`. `.invalid` is a reserved top-level domain that never resolves, so a browser that renders the payload makes no request. A custom `--wordlist` can use the same `{{OAST}}` placeholder, alongside `{{CANARY}}`.

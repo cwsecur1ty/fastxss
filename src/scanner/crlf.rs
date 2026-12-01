@@ -21,7 +21,7 @@ const CRLF_PAYLOAD_TEMPLATES: &[&str] = &[
     // Response splitting with XSS body
     "%0d%0aContent-Type:%20text/html%0d%0a%0d%0a<script>alert(1)</script>",
     // Set-Cookie injection
-    "%0d%0aSet-Cookie:%20xss=injected",
+    "%0d%0aSet-Cookie:%20{V}=injected",
     // Line feed only (some servers)
     "\nInjected-Header:{V}",
     // Carriage return only
@@ -116,7 +116,7 @@ impl Scanner for CrlfScanner {
                 let cookie_injected = headers
                     .get_all("set-cookie")
                     .iter()
-                    .any(|v| v.to_str().unwrap_or("").contains("xss=injected"));
+                    .any(|v| v.to_str().unwrap_or("").contains(&format!("{}=injected", self.canary_value)));
 
                 if header_injected || body_injected || cookie_injected {
                     let (severity, description) = if body_injected {
@@ -199,5 +199,28 @@ impl Scanner for CrlfScanner {
         }
 
         findings
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crlf_markers_carry_the_prefix() {
+        let scanner = CrlfScanner::new("i7b7da811");
+        let payloads = scanner.payloads();
+        assert_eq!(payloads.len(), CRLF_PAYLOAD_TEMPLATES.len());
+        for p in &payloads {
+            assert!(!p.contains("{V}"), "{p}");
+            assert!(!p.contains("fxss"), "{p}");
+            // Every probe except the two response-splitting bodies (which
+            // carry no marker at all) carries the prefix.
+            if !p.contains("<script>alert(1)</script>") {
+                assert!(p.contains("i7b7da811"), "{p}");
+            }
+        }
+        assert!(payloads.iter().any(|p| p.ends_with("Injected-Header:i7b7da811")));
+        assert!(payloads.iter().any(|p| p.ends_with("Set-Cookie:%20i7b7da811=injected")));
     }
 }

@@ -54,6 +54,19 @@ impl BlindScanner {
         }
     }
 
+    /// Like [`Self::new`], sharing `token_map` with a callback listener's
+    /// `TokenTracker` that was created before the listener's port was known.
+    pub fn with_token_map(
+        callback: BlindCallback,
+        token_map: Arc<DashMap<String, BlindInjectionRecord>>,
+    ) -> Self {
+        Self {
+            callback,
+            token_map,
+            injections: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
     pub fn token_map(&self) -> Arc<DashMap<String, BlindInjectionRecord>> {
         self.token_map.clone()
     }
@@ -116,11 +129,23 @@ impl Scanner for BlindScanner {
         // `//<canary>.<oast-domain>`; in listener mode FastXSS's own server.
         let templates = payload_engine.blind_templates();
 
-        // Inject blind payloads into all form fields
+        // Inject blind payloads into all form fields. Each injectable field
+        // gets the same template with its own canary, in the same request, so
+        // a callback names the field.
         for form in &target.forms {
+            let (method, location) = if form.method == "POST" {
+                ("POST", ParamLocation::Body)
+            } else {
+                ("GET", ParamLocation::Query)
+            };
+            // A GET form whose action isn't a URL can't be submitted: skip it
+            // before recording anything, so every record is a request sent.
+            if method == "GET" && url::Url::parse(&form.action).is_err() {
+                continue;
+            }
             for template in templates.iter().take(15) {
-                let gp = payload_engine.blind_payload(template, &self.callback);
                 let mut form_data = HashMap::new();
+                let mut canaries = Vec::new();
 
                 for field in &form.fields {
                     if field.field_type == "text"
@@ -129,7 +154,11 @@ impl Scanner for BlindScanner {
                         || field.field_type == "email"
                         || field.field_type == "search"
                     {
+                        let gp = payload_engine.blind_payload(template, &self.callback);
                         form_data.insert(field.name.clone(), gp.payload.clone());
+                        self.record(&gp, &form.action, &field.name, location.clone(), method)
+                            .await;
+                        canaries.push(gp.canary);
                     } else {
                         form_data.insert(
                             field.name.clone(),
@@ -138,25 +167,13 @@ impl Scanner for BlindScanner {
                     }
                 }
 
-                // Track this injection, once per injectable field.
-                for field in &form.fields {
-                    self.record(
-                        &gp,
-                        &form.action,
-                        &field.name,
-                        ParamLocation::Body,
-                        &form.method,
-                    )
-                    .await;
-                }
-
                 // Submit the form
-                let result = if form.method == "POST" {
+                let result = if method == "POST" {
                     http_client.post_form(&form.action, &form_data).await
                 } else {
                     let mut url = match url::Url::parse(&form.action) {
                         Ok(u) => u,
-                        Err(_) => continue,
+                        Err(_) => continue, // checked above; unreachable
                     };
                     for (k, v) in &form_data {
                         url.query_pairs_mut().append_pair(k, v);
@@ -166,8 +183,8 @@ impl Scanner for BlindScanner {
 
                 if result.is_ok() {
                     debug!(
-                        "Blind XSS payload injected at {} with canary {}",
-                        form.action, gp.canary
+                        "Blind XSS payload injected at {} with canaries {:?}",
+                        form.action, canaries
                     );
                 }
             }
@@ -181,9 +198,11 @@ impl Scanner for BlindScanner {
                     let test_url =
                         crate::utils::url::set_query_param(&target.url, &point.name, &gp.payload);
 
+                    // The page URL, not the payload-carrying one: the canary
+                    // and the parameter name identify the injection.
                     self.record(
                         &gp,
-                        test_url.as_str(),
+                        target.url.as_str(),
                         &point.name,
                         ParamLocation::Query,
                         "GET",
@@ -195,27 +214,22 @@ impl Scanner for BlindScanner {
             }
         }
 
-        // Inject via headers (common logging/reflection targets)
+        // Inject via headers (common logging/reflection targets). Each header
+        // gets its own canary in the same request, so a callback names the
+        // header.
         let injectable_headers = [
             "User-Agent", "Referer", "X-Forwarded-For", "X-Forwarded-Host",
             "X-Original-URL", "X-Rewrite-URL", "Origin", "Accept-Language",
             "X-Client-IP", "X-Real-IP", "Forwarded", "CF-Connecting-IP",
         ];
         for template in templates.iter().take(10) {
-            let gp = payload_engine.blind_payload(template, &self.callback);
-            let headers: Vec<(String, String)> = injectable_headers
-                .iter()
-                .map(|h| (h.to_string(), gp.payload.clone()))
-                .collect();
-
-            self.record(
-                &gp,
-                target.url.as_str(),
-                "Header",
-                ParamLocation::Header,
-                "GET",
-            )
-            .await;
+            let mut headers: Vec<(String, String)> = Vec::new();
+            for h in injectable_headers {
+                let gp = payload_engine.blind_payload(template, &self.callback);
+                self.record(&gp, target.url.as_str(), h, ParamLocation::Header, "GET")
+                    .await;
+                headers.push((h.to_string(), gp.payload));
+            }
 
             let _ = http_client
                 .request("GET", target.url.as_str(), Some(&headers), None)
