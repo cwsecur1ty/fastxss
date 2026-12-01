@@ -343,15 +343,16 @@ mod tests {
             ("waf_bypass", &s.waf_bypass),
             ("mxss", &s.mxss),
         ];
-        // Blind payloads in listener mode name the operator's callback host.
-        let listener = BlindCallback::Listener {
-            host: "callback.invalid".into(),
-            port: 8844,
+        // Blind payloads call back under the engine's payload host: the OAST
+        // domain, or fastxss.invalid without one. (Without --oast-domain,
+        // main.rs skips blind scanning; the templates are checked anyway.)
+        let callback = BlindCallback {
+            domain: engine.payload_host().to_string(),
         };
         let mut out = Vec::new();
         for (name, set) in sets {
             for template in set {
-                let t = listener.fill(template, "fxsstest0001");
+                let t = callback.fill(template, "fxsstest0001");
                 out.push((name, engine.fill(&t, "fxsstest0001")));
             }
         }
@@ -446,7 +447,7 @@ mod tests {
     #[test]
     fn oast_blind_payloads_call_back_to_their_own_canary_under_the_oast_domain() {
         let engine = PayloadEngine::new(None, Some(OAST), DEFAULT_CANARY_PREFIX);
-        let callback = BlindCallback::Oast {
+        let callback = BlindCallback {
             domain: OAST.to_string(),
         };
         let templates = engine.blind_templates();
@@ -456,7 +457,7 @@ mod tests {
             let gp = engine.blind_payload(template, &callback);
             assert!(canaries.insert(gp.canary.clone()), "canary reused");
             assert!(!gp.payload.contains("{{"), "placeholder left in {}", gp.payload);
-            assert!(!gp.payload.contains("/c/"), "listener path in {}", gp.payload);
+            assert!(!gp.payload.contains("/c/"), "callback path left in {}", gp.payload);
             let hosts = hosts_in(&gp.payload);
             assert!(!hosts.is_empty(), "no callback host in {}", gp.payload);
             for host in hosts {
@@ -466,30 +467,11 @@ mod tests {
     }
 
     #[test]
-    fn listener_blind_payloads_call_the_listener_with_their_canary() {
-        let engine = PayloadEngine::new(None, Some(OAST), DEFAULT_CANARY_PREFIX);
-        let callback = BlindCallback::Listener {
-            host: "127.0.0.1".into(),
-            port: 8844,
-        };
-        for template in engine.blind_templates() {
-            let gp = engine.blind_payload(template, &callback);
-            assert!(
-                gp.payload
-                    .contains(&format!("http://127.0.0.1:8844/c/{}", gp.canary)),
-                "{}",
-                gp.payload
-            );
-            assert!(!gp.payload.contains(OAST), "{}", gp.payload);
-        }
-    }
-
-    #[test]
     fn every_canary_starts_with_the_prefix() {
         let prefix = "i7b7da811";
         let engine = PayloadEngine::new(None, Some(OAST), prefix);
         assert_eq!(engine.canary_prefix(), prefix);
-        let callback = BlindCallback::Oast {
+        let callback = BlindCallback {
             domain: OAST.to_string(),
         };
         let mut all = vec![engine.reflection_probe()];

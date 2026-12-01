@@ -182,7 +182,7 @@ FastXSS payloads never name a real third-party domain. A stored payload can stay
 
 `--oast-domain` takes a domain name only: no scheme, port, path or IP address. FastXSS doesn't poll the OAST server; correlate callbacks on the server's side using the canary. A custom `--wordlist` can use the `{{OAST}}` placeholder, alongside `{{CANARY}}`.
 
-Blind XSS payloads use the same scheme when `--oast-domain` is given: they call `<canary>.<oast-domain>`, no local listener starts, and every blind injection is listed in the report's `blind_injections` (below). Without `--oast-domain` they call FastXSS's own listener, which binds `127.0.0.1` only (`--callback-host`, `--callback-port`).
+Blind XSS payloads use the same scheme: they call `<canary>.<oast-domain>`, and every blind injection is listed in the report's `blind_injections` (below). Blind scanning runs only with `--oast-domain`: FastXSS has no callback listener of its own, so without it blind scanning is skipped. (The listener and its `--callback-host`, `--callback-port` and `--blind-wait-secs` flags have been removed; they are usage errors, exit code 2.) A blind payload only proves that it ran: one request to its callback host carrying the canary, with nothing read from the page or the visitor.
 
 ---
 
@@ -239,7 +239,7 @@ The report is a JSON object with two top-level arrays: `findings` and `blind_inj
 
 **Output shape.** Earlier versions wrote a bare JSON array of findings. From this version the report is an object; the findings are under `findings`. A reader that accepted either an array or an object with a `findings` key needs no change.
 
-**`blind_injections`** records every blind-XSS injection the run made, so an orchestrator that polls its OAST server can match a callback to the injection that caused it. It is populated whenever blind scanning runs (it is empty with `--disable-blind`). Each entry:
+**`blind_injections`** records every blind-XSS injection the run made, so an orchestrator that polls its OAST server can match a callback to the injection that caused it. It is populated whenever blind scanning runs, and empty when it doesn't (`--disable-blind`, or no `--oast-domain`). Each entry:
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -248,9 +248,9 @@ The report is a JSON object with two top-level arrays: `findings` and `blind_inj
 | `injection_point` | string | The parameter, form-field or header name |
 | `location` | string | `Query` (query parameter, or a field of a GET form), `Body` (a field of a POST form), or `Header` |
 | `method` | string | The HTTP method the injection used |
-| `payload_host` | string | The host the payload calls back to: `<canary>.<oast-domain>` with `--oast-domain`, else the listener host |
+| `payload_host` | string | The host the payload calls back to: `<canary>.<oast-domain>` |
 
-With `--oast-domain` and blind scanning on, FastXSS points blind payloads at `<canary>.<oast-domain>` and starts **no** local listener; poll your OAST server and correlate by `canary`.
+FastXSS reports no blind finding itself: poll your OAST server and correlate each callback by `canary`. A callback can arrive long after the scan, whenever someone renders the stored payload.
 
 ### JSON to stdout (pipe-friendly)
 

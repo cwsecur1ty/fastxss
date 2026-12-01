@@ -1,6 +1,5 @@
 #![allow(dead_code)]
 
-mod callback;
 mod config;
 mod crawler;
 mod credentials;
@@ -18,9 +17,6 @@ use tokio::sync::{mpsc, Mutex};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
-use crate::callback::server::CallbackServer;
-use crate::callback::token::TokenTracker;
-use dashmap::DashMap;
 use crate::config::{Config, OutputFormat};
 use crate::crawler::api_discovery::ApiDiscovery;
 use crate::crawler::graphql::GraphqlDiscovery;
@@ -150,63 +146,31 @@ async fn main() -> Result<()> {
         ReflectedScanner::new()
     });
 
-    // Blind scanner + callback (optional). Decision a (Cameron, 2026-11-30):
-    //   - no listener unless blind mode is enabled;
-    //   - with --oast-domain, blind payloads call `//<canary>.<oast-domain>`
-    //     and NO local listener starts — the orchestrator polls the OAST
-    //     server and matches callbacks by canary (recorded in the report's
-    //     `blind_injections`);
-    //   - without it, FastXSS's own listener runs, bound to 127.0.0.1
-    //     (`callback::server::CALLBACK_BIND_IP`).
-    let mut callback_server: Option<CallbackServer> = None;
+    // Blind scanner (optional). Blind payloads call back to the run's OAST
+    // server, `//<canary>.<oast-domain>`; the orchestrator polls it and
+    // matches callbacks by canary, using the report's `blind_injections`.
+    // FastXSS has no listener of its own (decision 6, Cameron, 2026-12-01),
+    // so without --oast-domain there's nowhere to call back to, and blind
+    // scanning is skipped.
     let blind_scanner: Option<Arc<BlindScanner>> = if config.disable_blind {
         None
     } else if let Some(domain) = config.oast_domain.clone() {
-        // OAST mode: no local listener at all.
-        println!(
-            "{} Blind XSS via the OAST server {} (no local listener)",
-            "[*]".bright_blue(),
-            domain.bright_yellow()
-        );
-        Some(Arc::new(BlindScanner::new(BlindCallback::Oast { domain })))
-    } else {
-        // Listener mode: bind first (loopback), then point payloads at the
-        // port actually bound, so `--callback-port 0` works too.
-        let token_map = Arc::new(DashMap::new());
-        let tracker = Arc::new(TokenTracker::new(token_map.clone()));
-        match CallbackServer::start(config.callback_port, tracker, finding_tx.clone()).await {
-            Ok(server) => {
-                let bound = server.local_addr();
-                println!(
-                    "{} Callback server listening on {}",
-                    "[*]".bright_blue(),
-                    bound.to_string().bright_yellow()
-                );
-                let callback_host = config
-                    .callback_host
-                    .clone()
-                    .unwrap_or_else(|| bound.ip().to_string());
-                callback_server = Some(server);
-                Some(Arc::new(BlindScanner::with_token_map(
-                    BlindCallback::Listener {
-                        host: callback_host,
-                        port: bound.port(),
-                    },
-                    token_map,
-                )))
-            }
-            Err(e) => {
-                // Payloads pointing at a port nobody (or something else)
-                // listens on are worse than none: skip blind scanning.
-                eprintln!(
-                    "{} Blind XSS skipped: couldn't start the callback listener on 127.0.0.1:{}: {}",
-                    "[!]".bright_red(),
-                    config.callback_port,
-                    e
-                );
-                None
-            }
+        if !quiet {
+            println!(
+                "{} Blind XSS via the OAST server {}",
+                "[*]".bright_blue(),
+                domain.bright_yellow()
+            );
         }
+        Some(Arc::new(BlindScanner::new(BlindCallback { domain })))
+    } else {
+        if !quiet {
+            println!(
+                "{} Blind XSS skipped: it needs --oast-domain",
+                "[*]".bright_blue()
+            );
+        }
+        None
     };
 
     // Ctrl+C signal handler for graceful shutdown
@@ -653,25 +617,6 @@ async fn main() -> Result<()> {
 
     // Drop finding_tx so receiver can finish
     drop(finding_tx);
-
-    // Wait for blind XSS callbacks — only in listener mode, where FastXSS's
-    // own server receives them. In OAST mode the orchestrator polls the OAST
-    // server, so there's nothing to wait for here.
-    if callback_server.is_some() && config.blind_wait_secs > 0 {
-        println!(
-            "\n{} Waiting {} seconds for blind XSS callbacks...",
-            "[*]".bright_blue(),
-            config.blind_wait_secs.to_string().bright_yellow()
-        );
-        tokio::time::sleep(std::time::Duration::from_secs(config.blind_wait_secs)).await;
-    }
-
-    // Stop the callback server. It drops its findings sender first, so the
-    // receiver below can finish even if a client keeps a connection open
-    // (the same "last sender must go" rule as the --no-crawl fix, 532b3db).
-    if let Some(server) = callback_server {
-        server.shutdown().await;
-    }
 
     // Collect all findings (with optional real-time JSON streaming)
     let json_stream_path = config.json_stream.clone();

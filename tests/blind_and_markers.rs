@@ -1,20 +1,20 @@
-//! End-to-end checks of decisions a and e, running the real binary against a
-//! recording HTTP server on 127.0.0.1.
+//! End-to-end checks of decisions a, e and 6, running the real binary against
+//! a recording HTTP server on 127.0.0.1.
 //!
 //! - `custom_prefix_is_on_every_marker_carrying_request`: with
 //!   `--canary-prefix`, every request FastXSS sends either carries the prefix,
 //!   is a plain page fetch, or carries a built-in payload that has no marker at
 //!   all. No `fxss` marker is left anywhere. With `--oast-domain`, blind
-//!   payloads call `<canary>.<oast-domain>`, no listener starts, and the
-//!   report's `blind_injections` records every one of them.
-//! - `listener_mode_binds_loopback_and_turns_a_callback_into_a_finding`:
-//!   without `--oast-domain`, the listener binds 127.0.0.1 (port 0 here, so
-//!   the payloads must carry the bound port), a callback to it becomes a Blind
-//!   finding, and the process still exits.
+//!   payloads call `<canary>.<oast-domain>` and nothing else, and the report's
+//!   `blind_injections` records every one of them.
+//! - `without_an_oast_domain_blind_scanning_is_skipped`: FastXSS has no
+//!   callback listener (decision 6), so without `--oast-domain` it sends no
+//!   blind payload and records no blind injection.
+//! - `the_listener_flags_are_gone`: `--callback-port`, `--callback-host` and
+//!   `--blind-wait-secs` are usage errors (exit 2, nothing sent).
 //!
-//! Hermetic: the only servers are the test's own and FastXSS's loopback
-//! listener; `oast.example.com` is only a name inside payloads, never
-//! contacted; the child gets no proxy settings.
+//! Hermetic: the only server is the test's own; `oast.example.com` is only a
+//! name inside payloads, never contacted; the child gets no proxy settings.
 
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
@@ -78,33 +78,25 @@ struct RecordingServer {
     port: u16,
     stop: Arc<AtomicBool>,
     seen: Arc<Mutex<Vec<Seen>>>,
-    fired: Arc<Mutex<Vec<String>>>,
     accept_thread: Option<thread::JoinHandle<()>>,
 }
 
 impl RecordingServer {
-    /// `fire_callbacks`: when a request carries a listener callback URL
-    /// (`http://127.0.0.1:<port>/c/<canary>`), call it once, as a victim's
-    /// browser would.
-    fn start(fire_callbacks: bool) -> Self {
+    fn start() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind 127.0.0.1:0");
         listener.set_nonblocking(true).unwrap();
         let port = listener.local_addr().unwrap().port();
         let stop = Arc::new(AtomicBool::new(false));
         let seen = Arc::new(Mutex::new(Vec::new()));
-        let fired = Arc::new(Mutex::new(Vec::new()));
         let accept_thread = {
-            let (stop, seen, fired) = (stop.clone(), seen.clone(), fired.clone());
+            let (stop, seen) = (stop.clone(), seen.clone());
             thread::spawn(move || {
                 while !stop.load(Ordering::SeqCst) {
                     match listener.accept() {
                         Ok((stream, _)) => {
-                            let (seen, fired) = (seen.clone(), fired.clone());
+                            let seen = seen.clone();
                             thread::spawn(move || {
                                 if let Ok(req) = handle(stream) {
-                                    if fire_callbacks {
-                                        maybe_fire(&req, &fired);
-                                    }
                                     seen.lock().unwrap().push(req);
                                 }
                             });
@@ -121,7 +113,6 @@ impl RecordingServer {
             port,
             stop,
             seen,
-            fired,
             accept_thread: Some(accept_thread),
         }
     }
@@ -138,33 +129,6 @@ impl Drop for RecordingServer {
             let _ = t.join();
         }
     }
-}
-
-/// Calls the first listener callback URL a request carries, once per run.
-fn maybe_fire(req: &Seen, fired: &Arc<Mutex<Vec<String>>>) {
-    let re = Regex::new(r"http://127\.0\.0\.1:(\d+)/c/([a-z][a-z0-9]{8,24})").unwrap();
-    let text = req.text();
-    let Some(c) = re.captures(&text) else { return };
-    let (port, canary) = (c[1].to_string(), c[2].to_string());
-    {
-        let mut f = fired.lock().unwrap();
-        if !f.is_empty() {
-            return;
-        }
-        f.push(format!("{port} {canary}"));
-    }
-    thread::spawn(move || {
-        if let Ok(mut s) = TcpStream::connect(format!("127.0.0.1:{port}")) {
-            let _ = s.set_read_timeout(Some(Duration::from_secs(5)));
-            let _ = write!(
-                s,
-                "GET /c/{canary} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
-                 User-Agent: test-victim\r\nConnection: close\r\n\r\n"
-            );
-            let mut sink = Vec::new();
-            let _ = s.read_to_end(&mut sink);
-        }
-    });
 }
 
 /// The page: reflects `q` HTML-escaped (the alphanumeric probe canary still
@@ -385,7 +349,7 @@ fn array<'a>(report: &'a serde_json::Value, key: &str) -> &'a Vec<serde_json::Va
 
 #[test]
 fn custom_prefix_is_on_every_marker_carrying_request() {
-    let server = RecordingServer::start(false);
+    let server = RecordingServer::start();
     let page_url = format!("http://127.0.0.1:{}/page?q=hello", server.port);
     let run = run_fastxss(
         "markers",
@@ -406,8 +370,8 @@ fn custom_prefix_is_on_every_marker_carrying_request() {
         run.stderr
     );
     assert!(
-        !run.stdout.contains("Callback server listening"),
-        "a listener started in OAST mode:\n{}",
+        run.stdout.contains("Blind XSS via the OAST server"),
+        "blind scanning didn't start:\n{}",
         run.stdout
     );
 
@@ -449,7 +413,7 @@ fn custom_prefix_is_on_every_marker_carrying_request() {
     assert!(any(&format!("Set-Cookie:%20{PREFIX}=injected")), "no CRLF cookie marker");
     assert!(any(&format!("{PREFIX}waftest=")), "no WAF probe");
     assert!(any(&format!("{PREFIX}nocache=")), "no stored-scan cache-buster");
-    assert!(!any(&format!("/c/{PREFIX}")), "a listener callback URL was sent");
+    assert!(!any(&format!("/c/{PREFIX}")), "a callback path was sent");
 
     // Blind: payloads call <canary>.<oast-domain>, and every one is recorded.
     let host_re = Regex::new(&format!(r"({PREFIX}[a-z0-9]{{8}})\.oast\.example\.com")).unwrap();
@@ -510,46 +474,56 @@ fn custom_prefix_is_on_every_marker_carrying_request() {
 }
 
 #[test]
-fn listener_mode_binds_loopback_and_turns_a_callback_into_a_finding() {
-    let server = RecordingServer::start(true);
+fn without_an_oast_domain_blind_scanning_is_skipped() {
+    let server = RecordingServer::start();
     let page_url = format!("http://127.0.0.1:{}/page?q=hello", server.port);
-    let run = run_fastxss(
-        "listener",
-        &page_url,
-        &["--callback-port", "0", "--blind-wait-secs", "3"],
+    let run = run_fastxss("no-oast", &page_url, &["--canary-prefix", PREFIX]);
+    assert!(
+        matches!(run.code, Some(0) | Some(1)),
+        "exit {:?}\nstderr:\n{}",
+        run.code,
+        run.stderr
     );
-
-    let bound = Regex::new(r"Callback server listening on 127\.0\.0\.1:(\d+)")
-        .unwrap()
-        .captures(&run.stdout)
-        .unwrap_or_else(|| panic!("no loopback listener line:\n{}", run.stdout));
-    let port: u16 = bound[1].parse().unwrap();
-    assert_ne!(port, 0);
-
-    // Every listener URL in a payload names the loopback address and the
-    // port actually bound.
-    let url_re = Regex::new(r"http://([0-9.]+):(\d+)/c/").unwrap();
-    let mut urls = 0;
-    for req in server.seen() {
-        for c in url_re.captures_iter(&req.text()) {
-            assert_eq!(&c[1], "127.0.0.1");
-            assert_eq!(c[2].parse::<u16>().unwrap(), port);
-            urls += 1;
-        }
+    assert!(
+        run.stdout.contains("Blind XSS skipped: it needs --oast-domain"),
+        "no skip notice:\n{}",
+        run.stdout
+    );
+    assert!(
+        array(&run.report, "blind_injections").is_empty(),
+        "blind injections without an OAST domain: {}",
+        run.report
+    );
+    // No blind payload went out: none names a callback, under any host.
+    let seen = server.seen();
+    assert!(!seen.is_empty(), "the page was never fetched");
+    for req in &seen {
+        let text = req.text();
+        assert!(!text.contains("/c/"), "a callback path was sent: {text}");
+        assert!(
+            !text.contains("fetch('//") && !text.contains("new Image().src='//"),
+            "a blind callback payload was sent: {text}"
+        );
     }
-    assert!(urls > 0, "no blind payload named the listener");
+}
 
-    let fired = server.fired.lock().unwrap().clone();
-    assert_eq!(fired.len(), 1, "the test never called the listener");
-    let fired_canary = fired[0].split(' ').nth(1).unwrap().to_string();
-
-    assert_eq!(run.code, Some(1), "expected findings (exit 1)\nstderr:\n{}", run.stderr);
-    let blind_finding = array(&run.report, "findings")
-        .iter()
-        .any(|f| f["scanner_type"] == "Blind");
-    assert!(blind_finding, "no Blind finding: {}", run.report);
-    let recorded = array(&run.report, "blind_injections").iter().any(|i| {
-        i["canary"] == fired_canary.as_str() && i["payload_host"] == "127.0.0.1"
-    });
-    assert!(recorded, "{fired_canary} not in blind_injections");
+#[test]
+fn the_listener_flags_are_gone() {
+    for args in [
+        ["--callback-port", "0"],
+        ["--callback-host", "127.0.0.1"],
+        ["--blind-wait-secs", "1"],
+    ] {
+        // clap rejects the flag before anything is sent, so the target is
+        // never contacted.
+        let out = Command::new(env!("CARGO_BIN_EXE_fastxss"))
+            .args(["--target", "http://127.0.0.1:9/"])
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .expect("start the fastxss binary");
+        assert_eq!(out.status.code(), Some(2), "{args:?} was accepted");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains(args[0]), "{args:?}: {stderr}");
+    }
 }

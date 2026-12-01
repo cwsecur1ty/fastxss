@@ -20,7 +20,7 @@ Reflected, stored, DOM-based, and blind/out-of-band XSS. All in one tool.
 - **Reflected XSS** -- Probe-first detection with context-aware payloads. Browser-verified execution confirmation.
 - **Stored XSS** -- Inject via forms, revisit pages to detect persistence.
 - **DOM-based XSS** -- Headless Chrome with 15+ JavaScript sink hooks.
-- **Blind/OOB XSS** -- Built-in callback server with unique token tracking.
+- **Blind/OOB XSS** -- Payloads call back to your OAST server with a unique canary per injection; every injection is listed in the JSON report.
 - **API & GraphQL** -- OpenAPI/Swagger spec parsing, GraphQL introspection, JSON body injection.
 - **Parameter Mining** -- 200+ built-in params, JS source extraction, response-diff hidden param detection.
 - **Cookie XSS** -- Cookie value reflection testing with targeted payloads.
@@ -72,11 +72,8 @@ fastxss -t https://example.com --oast-domain oast.example.com
 # Through a proxy
 fastxss -t https://example.com --proxy http://127.0.0.1:8080 --insecure
 
-# Blind XSS through the OAST server (no local listener)
+# Blind XSS through the OAST server (blind scanning needs --oast-domain)
 fastxss -t https://example.com --oast-domain oast.example.com
-
-# Blind XSS with the built-in loopback listener (local/lab targets)
-fastxss -t https://example.com --callback-port 8844
 
 # Prefix every marker with a run token, so requests can be attributed
 fastxss -t https://example.com --canary-prefix i7b7da811
@@ -140,16 +137,13 @@ A flag and its file can't be given together. Surrounding whitespace, including a
 | `--canary-prefix <PREFIX>` | Prefix every canary and marker starts with (default: `fxss`). 1-16 chars, `[a-z][a-z0-9]*` (see below) |
 | `--wordlist <PATH>` | Custom XSS payload wordlist |
 | `--param-wordlist <PATH>` | Parameter mining wordlist |
-| `--callback-host <HOST>` | Payload host for the built-in blind listener (default: `127.0.0.1`). The listener itself always binds `127.0.0.1` |
-| `--callback-port <PORT>` | Built-in blind listener port (default: 8844; `0` picks a free port) |
 | `--insecure` | Accept invalid TLS certs |
 
 **Payload hosts.** Payloads never name a real third-party domain: a stored payload can stay in the target's data after the scan and load in a real visitor's browser. Payloads that load an external resource (such as `<script src=//…>`) name `<canary>.<oast-domain>`, so a callback can be matched to the injection that caused it. Without `--oast-domain` they name `<canary>.fastxss.invalid`. Payloads that are only checked for reflection always use `fastxss.invalid`. `.invalid` is a reserved top-level domain that never resolves, so a browser that renders the payload makes no request. A custom `--wordlist` can use the same `{{OAST}}` placeholder, alongside `{{CANARY}}`.
 
-**Blind XSS.** The callback listener never starts unless blind scanning is on (it's on by default; `--disable-blind` turns it off).
+**Blind XSS** runs only with `--oast-domain` (and not with `--disable-blind`). Blind payloads call back to `<canary>.<oast-domain>`, the same host scheme as the other external-resource payloads. The OAST server receives the callbacks; your orchestrator polls it and matches each callback to its injection by the canary. Every blind injection is recorded in the JSON report's `blind_injections` array (see [INTEGRATION.md](INTEGRATION.md)). FastXSS has no callback listener of its own, so without `--oast-domain` it skips blind scanning and says so. (The listener and its `--callback-host`, `--callback-port` and `--blind-wait-secs` flags have been removed; they are usage errors now, exit code 2.)
 
-- **With `--oast-domain`:** blind payloads call back to `<canary>.<oast-domain>` — the same host scheme as the other external-resource payloads — and **no local listener starts**. The OAST server receives the callbacks; your orchestrator polls it and matches each callback to its injection by the canary. Every blind injection is recorded in the JSON report's `blind_injections` array (see [INTEGRATION.md](INTEGRATION.md)).
-- **Without `--oast-domain`:** FastXSS runs its built-in listener, which **binds `127.0.0.1`** (loopback only). The payload host defaults to `127.0.0.1`, so this mode suits local and lab targets whose browser runs on the same host. `--callback-host` sets the payload host and `--callback-port` the port; the bind address is always loopback.
+A blind payload only proves that it ran: it makes one request to its callback host, carrying the canary, and reads nothing from the page or the visitor (no cookies, storage, page HTML, URL or domain). Stored payloads can fire long after the scan, in real users' browsers. A test fails if a built-in blind template reads page or visitor data, or sends anything beyond the callback.
 
 **Canary prefix.** Every marker FastXSS sends — the canaries in payloads, the parameter miner's reflection marker, the CRLF and WAF probe values, the DOM and cache-busting parameter names — starts with a shared prefix. It defaults to `fxss`. Pass `--canary-prefix <PREFIX>` to change it; an orchestrator can pass its run token (for example `i7b7da811`), so every marker-carrying request can be attributed to the run from the target's logs. A prefix is 1 to 16 characters, a lowercase letter followed by lowercase letters or digits. A random canary part never forms a brand string (`k9`, `kanine`, `fastxss`, `sero`); a draw that would is thrown away and redrawn.
 
@@ -159,7 +153,7 @@ A flag and its file can't be given together. Surrounding whitespace, including a
 Crawler ──> Scanner Dispatcher ──> Reflected (probe-first + browser verify)
   │              │                  Stored (inject + revisit)
   │              │                  DOM (Chrome sink hooks)
-  │              │                  Blind (callback server)
+  │              │                  Blind (OAST callbacks)
   │              │
   │         Post-Scan ───────────> API Discovery (Swagger/OpenAPI)
   │                                GraphQL Introspection

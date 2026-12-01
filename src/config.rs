@@ -141,7 +141,8 @@ pub struct Config {
     #[arg(long, help_heading = "Scanners")]
     pub disable_dom: bool,
 
-    /// Skip blind/OOB XSS
+    /// Skip blind/OOB XSS. Blind XSS runs only with --oast-domain: its
+    /// payloads call back to the OAST server, never to FastXSS
     #[arg(long, help_heading = "Scanners")]
     pub disable_blind: bool,
 
@@ -238,18 +239,6 @@ pub struct Config {
     /// Max mined parameters to hand off to the reflected scanner [default: 50]
     #[arg(long, default_value = "50", help_heading = "Advanced")]
     pub max_mined_params: usize,
-
-    /// Blind XSS callback port [default: 8844]
-    #[arg(long, default_value = "8844", help_heading = "Advanced")]
-    pub callback_port: u16,
-
-    /// External host for blind XSS callbacks
-    #[arg(long, help_heading = "Advanced")]
-    pub callback_host: Option<String>,
-
-    /// Blind callback wait time (seconds) [default: 10]
-    #[arg(long, default_value = "10", help_heading = "Advanced")]
-    pub blind_wait_secs: u64,
 
     /// Accept invalid TLS certificates
     #[arg(long, help_heading = "Advanced")]

@@ -1,5 +1,4 @@
 use async_trait::async_trait;
-use dashmap::DashMap;
 use std::collections::HashMap;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -10,20 +9,16 @@ use crate::payloads::engine::PayloadEngine;
 use crate::payloads::host::BlindCallback;
 use crate::scanner::traits::*;
 
+/// Injects blind-XSS payloads that call back to the run's OAST server. It
+/// finds nothing itself: the orchestrator polls the OAST server and matches
+/// each callback to its injection by the canary, using the report's
+/// `blind_injections`.
 pub struct BlindScanner {
     callback: BlindCallback,
-    token_map: Arc<DashMap<String, BlindInjectionRecord>>,
     /// Every blind injection this scan made, for the JSON report
     /// (`blind_injections`), so an orchestrator polling the OAST server can
     /// match a callback to its injection. Kept in injection order.
     injections: Arc<Mutex<Vec<BlindInjection>>>,
-}
-
-#[derive(Debug, Clone)]
-pub struct BlindInjectionRecord {
-    pub url: String,
-    pub injection_point: InjectionPoint,
-    pub payload: String,
 }
 
 /// One recorded blind injection, serialised into the report's
@@ -40,8 +35,7 @@ pub struct BlindInjection {
     pub location: ParamLocation,
     /// The HTTP method the injection used.
     pub method: String,
-    /// The host the payload calls back to: `<canary>.<oast-domain>` in OAST
-    /// mode, or the listener host in listener mode.
+    /// The host the payload calls back to: `<canary>.<oast-domain>`.
     pub payload_host: String,
 }
 
@@ -49,26 +43,8 @@ impl BlindScanner {
     pub fn new(callback: BlindCallback) -> Self {
         Self {
             callback,
-            token_map: Arc::new(DashMap::new()),
             injections: Arc::new(Mutex::new(Vec::new())),
         }
-    }
-
-    /// Like [`Self::new`], sharing `token_map` with a callback listener's
-    /// `TokenTracker` that was created before the listener's port was known.
-    pub fn with_token_map(
-        callback: BlindCallback,
-        token_map: Arc<DashMap<String, BlindInjectionRecord>>,
-    ) -> Self {
-        Self {
-            callback,
-            token_map,
-            injections: Arc::new(Mutex::new(Vec::new())),
-        }
-    }
-
-    pub fn token_map(&self) -> Arc<DashMap<String, BlindInjectionRecord>> {
-        self.token_map.clone()
     }
 
     /// The blind injections recorded so far, in injection order.
@@ -84,19 +60,6 @@ impl BlindScanner {
         location: ParamLocation,
         method: &str,
     ) {
-        self.token_map.insert(
-            gp.canary.clone(),
-            BlindInjectionRecord {
-                url: url.to_string(),
-                injection_point: InjectionPoint {
-                    name: name.to_string(),
-                    location: location.clone(),
-                    original_value: None,
-                    context: None,
-                },
-                payload: gp.payload.clone(),
-            },
-        );
         self.injections.lock().await.push(BlindInjection {
             canary: gp.canary.clone(),
             url: url.to_string(),
@@ -125,8 +88,8 @@ impl Scanner for BlindScanner {
         http_client: &HttpClient,
     ) -> Vec<Finding> {
         // A fresh canary per injection (via blind_payload), so a callback's
-        // canary names exactly one injection. In OAST mode the payload calls
-        // `//<canary>.<oast-domain>`; in listener mode FastXSS's own server.
+        // canary names exactly one injection. The payload calls
+        // `//<canary>.<oast-domain>`.
         let templates = payload_engine.blind_templates();
 
         // Inject blind payloads into all form fields. Each injectable field
@@ -236,7 +199,8 @@ impl Scanner for BlindScanner {
                 .await;
         }
 
-        // Findings from blind XSS come through the callback server, not here
+        // Blind XSS is confirmed on the OAST server's side, by the
+        // orchestrator, so the scan itself reports nothing.
         Vec::new()
     }
 }
