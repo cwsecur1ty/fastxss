@@ -71,6 +71,9 @@ pub struct ParamMiner {
     semaphore: Arc<Semaphore>,
     custom_params: Vec<String>,
     max_results: usize,
+    /// The reflection marker, `<canary-prefix>mine1337`. Starts with the run's
+    /// prefix like every other marker FastXSS sends (decision e).
+    marker: String,
 }
 
 impl ParamMiner {
@@ -79,6 +82,7 @@ impl ParamMiner {
         concurrency: usize,
         custom_wordlist: Option<&Path>,
         max_results: usize,
+        canary_prefix: &str,
     ) -> Self {
         let mut custom_params = Vec::new();
         if let Some(path) = custom_wordlist {
@@ -95,6 +99,7 @@ impl ParamMiner {
             semaphore: Arc::new(Semaphore::new(concurrency.min(20))),
             custom_params,
             max_results,
+            marker: format!("{canary_prefix}mine1337"),
         }
     }
 
@@ -194,10 +199,11 @@ impl ParamMiner {
             let url = base_url.clone();
             let baseline = baseline_len;
             let threshold = len_threshold;
+            let marker = self.marker.clone();
 
             handles.push(tokio::spawn(async move {
                 let _permit = permit;
-                test_param_static(&client, &url, &param, baseline, threshold).await
+                test_param_static(&client, &url, &param, baseline, threshold, &marker).await
             }));
         }
 
@@ -262,8 +268,8 @@ async fn test_param_static(
     param: &str,
     baseline_len: usize,
     len_threshold: usize,
+    canary: &str,
 ) -> Option<(InjectionPoint, DetectionSignal)> {
-    let canary = "fxssmine1337";
     let mut test_url = base_url.clone();
     test_url.query_pairs_mut().append_pair(param, canary);
 

@@ -72,8 +72,14 @@ fastxss -t https://example.com --oast-domain oast.example.com
 # Through a proxy
 fastxss -t https://example.com --proxy http://127.0.0.1:8080 --insecure
 
-# Blind XSS with external callback
-fastxss -t https://example.com --callback-host callback.example.com --callback-port 8844
+# Blind XSS through the OAST server (no local listener)
+fastxss -t https://example.com --oast-domain oast.example.com
+
+# Blind XSS with the built-in loopback listener (local/lab targets)
+fastxss -t https://example.com --callback-port 8844
+
+# Prefix every marker with a run token, so requests can be attributed
+fastxss -t https://example.com --canary-prefix i7b7da811
 ```
 
 ## Options
@@ -130,14 +136,22 @@ A flag and its file can't be given together. Surrounding whitespace, including a
 | `--proxy <URL>` | HTTP/SOCKS5 proxy |
 | `--header <"Name: value">` | One custom header, never split, so the value may contain commas. Repeat for more. Overrides a `--headers` entry with the same name |
 | `--headers <H>` | Custom headers, comma-separated. Every comma splits, so a value can't contain one: use `--header` for that |
-| `--oast-domain <DOMAIN>` | Your callback (OAST) domain for payloads that load an external resource (see below) |
+| `--oast-domain <DOMAIN>` | Your callback (OAST) domain for payloads that load an external resource, including blind XSS (see below) |
+| `--canary-prefix <PREFIX>` | Prefix every canary and marker starts with (default: `fxss`). 1-16 chars, `[a-z][a-z0-9]*` (see below) |
 | `--wordlist <PATH>` | Custom XSS payload wordlist |
 | `--param-wordlist <PATH>` | Parameter mining wordlist |
-| `--callback-host <HOST>` | External host for blind callbacks |
-| `--callback-port <PORT>` | Callback server port (default: 8844) |
+| `--callback-host <HOST>` | Payload host for the built-in blind listener (default: `127.0.0.1`). The listener itself always binds `127.0.0.1` |
+| `--callback-port <PORT>` | Built-in blind listener port (default: 8844) |
 | `--insecure` | Accept invalid TLS certs |
 
 **Payload hosts.** Payloads never name a real third-party domain: a stored payload can stay in the target's data after the scan and load in a real visitor's browser. Payloads that load an external resource (such as `<script src=//…>`) name `<canary>.<oast-domain>`, so a callback can be matched to the injection that caused it. Without `--oast-domain` they name `<canary>.fastxss.invalid`. Payloads that are only checked for reflection always use `fastxss.invalid`. `.invalid` is a reserved top-level domain that never resolves, so a browser that renders the payload makes no request. A custom `--wordlist` can use the same `{{OAST}}` placeholder, alongside `{{CANARY}}`.
+
+**Blind XSS.** The callback listener never starts unless blind scanning is on (it's on by default; `--disable-blind` turns it off).
+
+- **With `--oast-domain`:** blind payloads call back to `<canary>.<oast-domain>` — the same host scheme as the other external-resource payloads — and **no local listener starts**. The OAST server receives the callbacks; your orchestrator polls it and matches each callback to its injection by the canary. Every blind injection is recorded in the JSON report's `blind_injections` array (see [INTEGRATION.md](INTEGRATION.md)).
+- **Without `--oast-domain`:** FastXSS runs its built-in listener, which **binds `127.0.0.1`** (loopback only). The payload host defaults to `127.0.0.1`, so this mode suits local and lab targets whose browser runs on the same host. `--callback-host` sets the payload host and `--callback-port` the port; the bind address is always loopback.
+
+**Canary prefix.** Every marker FastXSS sends — the canaries in payloads, the parameter miner's reflection marker, the CRLF and WAF probe values, the DOM and cache-busting parameter names — starts with a shared prefix. It defaults to `fxss`. Pass `--canary-prefix <PREFIX>` to change it; an orchestrator can pass its run token (for example `i7b7da811`), so every marker-carrying request can be attributed to the run from the target's logs. A prefix is 1 to 16 characters, a lowercase letter followed by lowercase letters or digits. A random canary part never forms a brand string (`k9`, `kanine`, `fastxss`, `sero`); a draw that would is thrown away and redrawn.
 
 ## How It Works
 
@@ -160,6 +174,24 @@ Reporter <── Findings Channel ──> Terminal / JSON / HTML
 4. **Verify** -- High-severity findings verified in headless Chrome for confirmed execution.
 5. **Discover** -- API probing, GraphQL introspection, and hidden parameter mining expand attack surface.
 6. **Report** -- Deduplicated, severity-rated findings with CSP header analysis.
+
+## Verifying CI locally (`scripts/verify.sh`)
+
+CI runs two gates: `cargo test --locked` and a cargo-deny licence check (`.github/workflows/ci.yml`). On a workstation where freshly built native binaries are blocked (for example Windows Smart App Control, which stops cargo's test executables from running), `scripts/verify.sh` runs those same gates inside containers, so a local pass means what CI's does.
+
+```bash
+scripts/verify.sh            # both checks
+scripts/verify.sh test       # just cargo test --locked
+scripts/verify.sh licences   # just the cargo-deny licence check
+```
+
+- Runs on Git Bash (Windows, Docker Desktop) and on Linux.
+- Uses the pinned `rust:1.99.1-slim-trixie` image (by digest) and the pinned, checksum-verified cargo-deny `0.20.2` — the same versions CI uses.
+- Mounts the repo read-only; keeps the crate registry and build artifacts in named Docker volumes so a second run is fast.
+- Runs one container at a time, each capped at 4 GiB of memory; never starts a compose stack.
+- Prints a `PASS`/`FAIL` line with the exit code for each check, and exits non-zero if any fails.
+
+Requires Docker (Docker Desktop on Windows). It's a convenience for local iteration; CI remains authoritative.
 
 ## Legal
 

@@ -194,35 +194,63 @@ Blind XSS payloads are separate: they call back to FastXSS's own callback server
 fastxss -t https://target.com --output-format json -o results.json --quiet
 ```
 
-Output is a JSON array of findings:
+The report is a JSON object with two top-level arrays: `findings` and `blind_injections`.
+
 ```json
-[
-  {
-    "id": "550e8400-e29b-41d4-a716-446655440000",
-    "scanner_type": "Reflected",
-    "severity": "High",
-    "confidence": "Confirmed",
-    "url": "https://target.com/search?q=%3Cscript%3Ealert(1)%3C/script%3E",
-    "injection_point": {
-      "name": "q",
-      "location": "Query",
-      "original_value": "test",
-      "context": null
-    },
-    "payload": "<script>alert('fxssabcd1234')</script>",
-    "evidence": "...surrounding HTML...",
-    "request": {
-      "method": "GET",
-      "url": "https://target.com/search?q=...",
-      "headers": [],
-      "body": null
-    },
-    "response_status": 200,
-    "context": "ScriptBlock",
-    "timestamp": "2026-04-05T12:00:00Z"
-  }
-]
+{
+  "findings": [
+    {
+      "id": "550e8400-e29b-41d4-a716-446655440000",
+      "scanner_type": "Reflected",
+      "severity": "High",
+      "confidence": "Confirmed",
+      "url": "https://target.com/search?q=%3Cscript%3Ealert(1)%3C/script%3E",
+      "injection_point": {
+        "name": "q",
+        "location": "Query",
+        "original_value": "test",
+        "context": null
+      },
+      "payload": "<script>alert('fxssabcd1234')</script>",
+      "evidence": "...surrounding HTML...",
+      "request": {
+        "method": "GET",
+        "url": "https://target.com/search?q=...",
+        "headers": [],
+        "body": null
+      },
+      "response_status": 200,
+      "context": "ScriptBlock",
+      "timestamp": "2026-04-05T12:00:00Z"
+    }
+  ],
+  "blind_injections": [
+    {
+      "canary": "i7b7da811k3m9ab0x",
+      "url": "https://target.com/feedback",
+      "injection_point": "message",
+      "location": "Body",
+      "method": "POST",
+      "payload_host": "i7b7da811k3m9ab0x.oast.example.com"
+    }
+  ]
+}
 ```
+
+**Output shape.** Earlier versions wrote a bare JSON array of findings. From this version the report is an object; the findings are under `findings`. A reader that accepted either an array or an object with a `findings` key needs no change.
+
+**`blind_injections`** records every blind-XSS injection the run made, so an orchestrator that polls its OAST server can match a callback to the injection that caused it. It is populated whenever blind scanning runs (it is empty with `--disable-blind`). Each entry:
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `canary` | string | The canary embedded in the payload; the callback carries it back. Unique per injection |
+| `url` | string | Where the payload was injected |
+| `injection_point` | string | The parameter or form-field name (`Header` for a header injection) |
+| `location` | string | `Query`, `Body`, or `Header` |
+| `method` | string | The HTTP method the injection used |
+| `payload_host` | string | The host the payload calls back to: `<canary>.<oast-domain>` with `--oast-domain`, else the listener host |
+
+With `--oast-domain` and blind scanning on, FastXSS points blind payloads at `<canary>.<oast-domain>` and starts **no** local listener; poll your OAST server and correlate by `canary`.
 
 ### JSON to stdout (pipe-friendly)
 
@@ -230,7 +258,7 @@ Output is a JSON array of findings:
 fastxss -t https://target.com --output-format json --quiet | jq '.'
 ```
 
-When `--quiet` is set with `--output-format json` and no `-o` file, JSON is written to stdout.
+When `--quiet` is set with `--output-format json` and no `-o` file, the same JSON object (with `findings` and `blind_injections`) is written to stdout.
 
 ### Real-Time JSON Streaming (`--json-stream`)
 
@@ -301,6 +329,8 @@ def run_fastxss(target, urls=None, forms=None, cookie=None, user_agent=None, oas
         cmd += ["--header", f"User-Agent: {user_agent}"]  # commas are fine
     if oast_domain:
         cmd += ["--oast-domain", oast_domain]
+    if run_token:
+        cmd += ["--canary-prefix", run_token]  # 1-16 chars, [a-z][a-z0-9]*
 
     # Credentials go through the environment, not the command line.
     env = dict(os.environ)
@@ -311,19 +341,27 @@ def run_fastxss(target, urls=None, forms=None, cookie=None, user_agent=None, oas
     if result.returncode == 2:
         raise ValueError(result.stderr.strip())  # bad arguments; nothing was sent
 
-    findings = []
+    findings, blind_injections = [], []
     try:
         with open("results.json") as f:
-            findings = json.load(f)
+            data = json.load(f)
+        if isinstance(data, dict):            # current shape
+            findings = data.get("findings", [])
+            blind_injections = data.get("blind_injections", [])
+        elif isinstance(data, list):          # older FastXSS wrote a bare array
+            findings = data
     except (FileNotFoundError, json.JSONDecodeError):
         pass
 
     return {
         "has_vulns": result.returncode == 1,
         "findings": findings,
+        "blind_injections": blind_injections,  # match OAST callbacks by canary
         "stderr": result.stderr,
     }
 ```
+
+(Add `run_token` to the function's parameters; it becomes `--canary-prefix` so every marker FastXSS sends carries the run token.)
 
 ---
 

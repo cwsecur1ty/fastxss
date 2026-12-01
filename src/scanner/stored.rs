@@ -117,10 +117,13 @@ impl Scanner for StoredScanner {
         }
 
         // Phase 2: Revisit the page with cache-busting to check for stored payloads
-        // Add cache-busting param + headers to avoid CDN/browser cached responses
+        // Add cache-busting param + headers to avoid CDN/browser cached responses.
+        // The param name is a marker FastXSS sends, so it carries the run's
+        // prefix (decision e).
+        let nocache_param = format!("{}nocache", payload_engine.canary_prefix());
         let revisit_url = {
             let mut u = target.url.clone();
-            u.query_pairs_mut().append_pair("_fxss_nocache", &format!("{}", std::time::SystemTime::now()
+            u.query_pairs_mut().append_pair(&nocache_param, &format!("{}", std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis()));
