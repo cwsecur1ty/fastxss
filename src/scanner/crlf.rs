@@ -6,38 +6,51 @@ use crate::payloads::engine::PayloadEngine;
 use crate::scanner::traits::*;
 use crate::utils::url::set_query_param;
 
-const CRLF_PAYLOADS: &[&str] = &[
+/// CRLF payload templates. `{V}` is the injected-header value, replaced with
+/// the canary prefix so the probe carries the run's marker (decision e).
+const CRLF_PAYLOAD_TEMPLATES: &[&str] = &[
     // Basic CRLF sequences
-    "%0d%0aInjected-Header:fxss",
-    "%0aInjected-Header:fxss",
-    "%0dInjected-Header:fxss",
+    "%0d%0aInjected-Header:{V}",
+    "%0aInjected-Header:{V}",
+    "%0dInjected-Header:{V}",
     "%0d%0a%0d%0a<script>alert(1)</script>",
     // Double encoding
-    "%250d%250aInjected-Header:fxss",
+    "%250d%250aInjected-Header:{V}",
     // Unicode variants
-    "%e5%98%8a%e5%98%8dInjected-Header:fxss",
+    "%e5%98%8a%e5%98%8dInjected-Header:{V}",
     // Response splitting with XSS body
     "%0d%0aContent-Type:%20text/html%0d%0a%0d%0a<script>alert(1)</script>",
     // Set-Cookie injection
-    "%0d%0aSet-Cookie:%20xss=injected",
+    "%0d%0aSet-Cookie:%20{V}=injected",
     // Line feed only (some servers)
-    "\nInjected-Header:fxss",
+    "\nInjected-Header:{V}",
     // Carriage return only
-    "\rInjected-Header:fxss",
+    "\rInjected-Header:{V}",
     // Null byte + CRLF
-    "%00%0d%0aInjected-Header:fxss",
+    "%00%0d%0aInjected-Header:{V}",
     // Tab + CRLF
-    "%09%0d%0aInjected-Header:fxss",
+    "%09%0d%0aInjected-Header:{V}",
 ];
 
 const CRLF_CANARY_HEADER: &str = "Injected-Header";
-const CRLF_CANARY_VALUE: &str = "fxss";
 
-pub struct CrlfScanner;
+pub struct CrlfScanner {
+    /// The injected-header value and detection marker: the canary prefix.
+    canary_value: String,
+}
 
 impl CrlfScanner {
-    pub fn new() -> Self {
-        Self
+    pub fn new(canary_prefix: &str) -> Self {
+        Self {
+            canary_value: canary_prefix.to_string(),
+        }
+    }
+
+    fn payloads(&self) -> Vec<String> {
+        CRLF_PAYLOAD_TEMPLATES
+            .iter()
+            .map(|t| t.replace("{V}", &self.canary_value))
+            .collect()
     }
 }
 
@@ -68,13 +81,15 @@ impl Scanner for CrlfScanner {
             false
         };
 
+        let crlf_payloads = self.payloads();
+
         // Test query parameters for CRLF injection
         for point in &target.params {
             if point.location != ParamLocation::Query {
                 continue;
             }
 
-            for payload in CRLF_PAYLOADS {
+            for payload in &crlf_payloads {
                 let test_url = set_query_param(&target.url, &point.name, payload);
 
                 let resp = match http_client.get(test_url.as_str()).await {
@@ -91,7 +106,7 @@ impl Scanner for CrlfScanner {
                     && headers
                         .get(CRLF_CANARY_HEADER)
                         .and_then(|v| v.to_str().ok())
-                        .map_or(false, |v| v.contains(CRLF_CANARY_VALUE));
+                        .map_or(false, |v| v.contains(&self.canary_value));
 
                 // Check for response body injection (response splitting)
                 let body_injected = body.contains("<script>alert(1)</script>")
@@ -101,7 +116,7 @@ impl Scanner for CrlfScanner {
                 let cookie_injected = headers
                     .get_all("set-cookie")
                     .iter()
-                    .any(|v| v.to_str().unwrap_or("").contains("xss=injected"));
+                    .any(|v| v.to_str().unwrap_or("").contains(&format!("{}=injected", self.canary_value)));
 
                 if header_injected || body_injected || cookie_injected {
                     let (severity, description) = if body_injected {
@@ -142,7 +157,10 @@ impl Scanner for CrlfScanner {
         }
 
         // Test URL path for CRLF
-        let path_payloads = ["%0d%0aInjected-Header:fxss", "%0aInjected-Header:fxss"];
+        let path_payloads = [
+            format!("%0d%0aInjected-Header:{}", self.canary_value),
+            format!("%0aInjected-Header:{}", self.canary_value),
+        ];
         for payload in &path_payloads {
             let test_url = format!("{}/{}", target.url.as_str().trim_end_matches('/'), payload);
             if let Ok(resp) = http_client.get(&test_url).await {
@@ -150,7 +168,7 @@ impl Scanner for CrlfScanner {
                     .headers()
                     .get(CRLF_CANARY_HEADER)
                     .and_then(|v| v.to_str().ok())
-                    .map_or(false, |v| v.contains(CRLF_CANARY_VALUE));
+                    .map_or(false, |v| v.contains(&self.canary_value));
 
                 if header_injected {
                     findings.push(Finding::new(
@@ -181,5 +199,28 @@ impl Scanner for CrlfScanner {
         }
 
         findings
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn crlf_markers_carry_the_prefix() {
+        let scanner = CrlfScanner::new("i7b7da811");
+        let payloads = scanner.payloads();
+        assert_eq!(payloads.len(), CRLF_PAYLOAD_TEMPLATES.len());
+        for p in &payloads {
+            assert!(!p.contains("{V}"), "{p}");
+            assert!(!p.contains("fxss"), "{p}");
+            // Every probe except the two response-splitting bodies (which
+            // carry no marker at all) carries the prefix.
+            if !p.contains("<script>alert(1)</script>") {
+                assert!(p.contains("i7b7da811"), "{p}");
+            }
+        }
+        assert!(payloads.iter().any(|p| p.ends_with("Injected-Header:i7b7da811")));
+        assert!(payloads.iter().any(|p| p.ends_with("Set-Cookie:%20i7b7da811=injected")));
     }
 }

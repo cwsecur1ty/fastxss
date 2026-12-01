@@ -15,16 +15,78 @@
 //!
 //! `.invalid` is reserved (RFC 2606, RFC 6761): it never resolves, so a
 //! browser that renders such a payload makes no request.
+//!
+//! Blind-XSS payloads call back to [`BlindCallback`]: the run's OAST server,
+//! given with `--oast-domain` (`//<canary>.<oast-domain>`, the same scheme as
+//! above). FastXSS has no callback listener of its own, so without
+//! `--oast-domain` it skips blind scanning.
+
+use crate::payloads::canary::{CANARY_RANDOM_LEN, DEFAULT_CANARY_PREFIX};
 
 /// Placeholder in payload files for the payload host.
 pub const OAST_PLACEHOLDER: &str = "{{OAST}}";
 
+/// Placeholder in blind payload files for the callback base URL. Blind
+/// payloads write `{{CALLBACK}}/c/{{CANARY}}`.
+pub const CALLBACK_PLACEHOLDER: &str = "{{CALLBACK}}";
+
 /// The payload host when no `--oast-domain` is given.
 pub const DEFAULT_PAYLOAD_HOST: &str = "fastxss.invalid";
 
-/// Longest accepted `--oast-domain`: room for a canary label in front of it
-/// (`fxss` + 8 characters + `.`) within DNS's 253-character limit.
-const MAX_OAST_DOMAIN_LEN: usize = 253 - 13;
+/// Longest domain name DNS allows, in its text form without a trailing dot.
+const MAX_DNS_NAME_LEN: usize = 253;
+
+/// Longest accepted `--oast-domain`: room for a canary label with the default
+/// prefix in front of it (`fxss` + 8 characters + `.`) within DNS's limit. A
+/// longer `--canary-prefix` leaves less room; [`check_canary_fits`] checks
+/// the combination at startup.
+const MAX_OAST_DOMAIN_LEN: usize =
+    MAX_DNS_NAME_LEN - (DEFAULT_CANARY_PREFIX.len() + CANARY_RANDOM_LEN + 1);
+
+/// Checks that `<canary>.<oast-domain>` fits DNS's length limit with this
+/// canary prefix. Called at startup, before anything is sent.
+pub fn check_canary_fits(canary_prefix: &str, oast_domain: &str) -> Result<(), String> {
+    let len = canary_prefix.len() + CANARY_RANDOM_LEN + 1 + oast_domain.len();
+    if len > MAX_DNS_NAME_LEN {
+        return Err(format!(
+            "--oast-domain is too long for this --canary-prefix: <canary>.<domain> \
+             would be {len} characters, and a domain name can have at most \
+             {MAX_DNS_NAME_LEN}"
+        ));
+    }
+    Ok(())
+}
+
+/// Where blind-XSS payloads call back to: the run's OAST server,
+/// `//<canary>.<domain>`. The orchestrator polls it and matches each callback
+/// to its injection by the canary (the report's `blind_injections`).
+///
+/// FastXSS used to have a listener mode as well. It never worked (its route
+/// never matched) and was removed (decision 6, Cameron, 2026-12-01).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlindCallback {
+    /// The OAST domain, as validated by [`parse_oast_domain`].
+    pub domain: String,
+}
+
+impl BlindCallback {
+    /// The host a payload with this canary calls.
+    pub fn host(&self, canary: &str) -> String {
+        format!("{canary}.{}", self.domain)
+    }
+
+    /// Fills a blind payload template's callback: `{{CALLBACK}}/c/{{CANARY}}`,
+    /// and any other `{{CALLBACK}}`, become `//<canary>.<domain>`.
+    /// Scheme-relative, like the other external-resource payloads, so the
+    /// callback uses the page's own scheme. `{{CANARY}}` and `{{OAST}}` are
+    /// left for `PayloadEngine::fill`.
+    pub fn fill(&self, template: &str, canary: &str) -> String {
+        let url = format!("//{}", self.host(canary));
+        template
+            .replace(&format!("{CALLBACK_PLACEHOLDER}/c/{{{{CANARY}}}}"), &url)
+            .replace(CALLBACK_PLACEHOLDER, &url)
+    }
+}
 
 /// clap value parser for `--oast-domain`: a DNS name only, without a scheme,
 /// port or path. Returned lower-case, without a trailing dot.
@@ -118,5 +180,57 @@ mod tests {
         assert!(parse_oast_domain(&too_long).is_err());
         let fits = [label.as_str(); 3].join(".") + ".example.com"; // 194
         assert!(parse_oast_domain(&fits).is_ok());
+    }
+
+    /// A domain of `len` characters made of valid labels.
+    fn domain_of_len(len: usize) -> String {
+        // 50-character labels: every 51st character is a dot, never the last.
+        let domain: String = (0..len)
+            .map(|i| if (i + 1) % 51 == 0 && i + 1 < len { '.' } else { 'a' })
+            .collect();
+        assert_eq!(domain.len(), len);
+        assert!(parse_oast_domain(&domain).is_ok() || len > MAX_OAST_DOMAIN_LEN);
+        domain
+    }
+
+    #[test]
+    fn the_default_prefix_fits_every_accepted_domain() {
+        assert_eq!(MAX_OAST_DOMAIN_LEN, 240);
+        let longest = domain_of_len(MAX_OAST_DOMAIN_LEN);
+        assert!(parse_oast_domain(&longest).is_ok());
+        assert!(check_canary_fits(DEFAULT_CANARY_PREFIX, &longest).is_ok());
+    }
+
+    #[test]
+    fn a_longer_prefix_needs_a_shorter_domain() {
+        // A run token: 9 characters, so 9 + 8 + 1 = 18 leaves 235.
+        let prefix = "i7b7da811";
+        assert!(check_canary_fits(prefix, &domain_of_len(235)).is_ok());
+        let err = check_canary_fits(prefix, &domain_of_len(236)).unwrap_err();
+        assert!(err.contains("254 characters"), "{err}");
+        // The longest prefix, 16: 16 + 8 + 1 = 25 leaves 228.
+        let prefix = "a".repeat(16);
+        assert!(check_canary_fits(&prefix, &domain_of_len(228)).is_ok());
+        assert!(check_canary_fits(&prefix, &domain_of_len(229)).is_err());
+    }
+
+    #[test]
+    fn oast_callbacks_name_the_canary_under_the_oast_domain() {
+        let cb = BlindCallback {
+            domain: "oast.example.com".into(),
+        };
+        assert_eq!(cb.host("fxssabcd1234"), "fxssabcd1234.oast.example.com");
+        assert_eq!(
+            cb.fill("<img src=\"{{CALLBACK}}/c/{{CANARY}}\">", "fxssabcd1234"),
+            "<img src=\"//fxssabcd1234.oast.example.com\">"
+        );
+        assert_eq!(
+            cb.fill("fetch('{{CALLBACK}}/c/{{CANARY}}')", "fxssabcd1234"),
+            "fetch('//fxssabcd1234.oast.example.com')"
+        );
+        assert_eq!(
+            cb.fill("<a href={{CALLBACK}}>", "fxssabcd1234"),
+            "<a href=//fxssabcd1234.oast.example.com>"
+        );
     }
 }

@@ -11,14 +11,17 @@ use crate::http::client::HttpClient;
 use crate::payloads::engine::PayloadEngine;
 use crate::scanner::traits::*;
 
-const SINK_HOOK_SCRIPT: &str = r#"
+/// Sink-hook script with `{PFX}` where the canary prefix goes. The matcher
+/// `{PFX}[a-z0-9]{8}` must use the run's prefix, or a canary built from a
+/// non-default prefix would never match (decision e).
+const SINK_HOOK_SCRIPT_TEMPLATE: &str = r#"
 (function() {
     window.__fxss_findings = [];
 
     // Hook document.write
     const origWrite = document.write.bind(document);
     document.write = function(s) {
-        if (typeof s === 'string' && s.match(/fxss[a-z0-9]{8}/)) {
+        if (typeof s === 'string' && s.match(/{PFX}[a-z0-9]{8}/)) {
             window.__fxss_findings.push({sink: 'document.write', value: s});
         }
         return origWrite(s);
@@ -29,7 +32,7 @@ const SINK_HOOK_SCRIPT: &str = r#"
     if (origInnerHTMLDesc && origInnerHTMLDesc.set) {
         Object.defineProperty(Element.prototype, 'innerHTML', {
             set: function(val) {
-                if (typeof val === 'string' && val.match(/fxss[a-z0-9]{8}/)) {
+                if (typeof val === 'string' && val.match(/{PFX}[a-z0-9]{8}/)) {
                     window.__fxss_findings.push({sink: 'innerHTML', value: val, element: this.tagName});
                 }
                 return origInnerHTMLDesc.set.call(this, val);
@@ -44,7 +47,7 @@ const SINK_HOOK_SCRIPT: &str = r#"
     if (origOuterHTMLDesc && origOuterHTMLDesc.set) {
         Object.defineProperty(Element.prototype, 'outerHTML', {
             set: function(val) {
-                if (typeof val === 'string' && val.match(/fxss[a-z0-9]{8}/)) {
+                if (typeof val === 'string' && val.match(/{PFX}[a-z0-9]{8}/)) {
                     window.__fxss_findings.push({sink: 'outerHTML', value: val});
                 }
                 return origOuterHTMLDesc.set.call(this, val);
@@ -57,7 +60,7 @@ const SINK_HOOK_SCRIPT: &str = r#"
     // Hook eval
     const origEval = window.eval;
     window.eval = function(s) {
-        if (typeof s === 'string' && s.match(/fxss[a-z0-9]{8}/)) {
+        if (typeof s === 'string' && s.match(/{PFX}[a-z0-9]{8}/)) {
             window.__fxss_findings.push({sink: 'eval', value: s});
         }
         return origEval(s);
@@ -68,7 +71,7 @@ const SINK_HOOK_SCRIPT: &str = r#"
     window.Function = function() {
         const args = Array.from(arguments);
         const body = args[args.length - 1];
-        if (typeof body === 'string' && body.match(/fxss[a-z0-9]{8}/)) {
+        if (typeof body === 'string' && body.match(/{PFX}[a-z0-9]{8}/)) {
             window.__fxss_findings.push({sink: 'Function', value: body});
         }
         return origFunction.apply(this, args);
@@ -77,7 +80,7 @@ const SINK_HOOK_SCRIPT: &str = r#"
     // Hook setTimeout/setInterval with string args
     const origSetTimeout = window.setTimeout;
     window.setTimeout = function(fn, delay) {
-        if (typeof fn === 'string' && fn.match(/fxss[a-z0-9]{8}/)) {
+        if (typeof fn === 'string' && fn.match(/{PFX}[a-z0-9]{8}/)) {
             window.__fxss_findings.push({sink: 'setTimeout', value: fn});
         }
         return origSetTimeout.apply(this, arguments);
@@ -85,7 +88,7 @@ const SINK_HOOK_SCRIPT: &str = r#"
 
     const origSetInterval = window.setInterval;
     window.setInterval = function(fn, delay) {
-        if (typeof fn === 'string' && fn.match(/fxss[a-z0-9]{8}/)) {
+        if (typeof fn === 'string' && fn.match(/{PFX}[a-z0-9]{8}/)) {
             window.__fxss_findings.push({sink: 'setInterval', value: fn});
         }
         return origSetInterval.apply(this, arguments);
@@ -97,7 +100,7 @@ const SINK_HOOK_SCRIPT: &str = r#"
             var orig = jQuery.fn[method];
             if (orig) {
                 jQuery.fn[method] = function(val) {
-                    if (typeof val === 'string' && val.match(/fxss[a-z0-9]{8}/)) {
+                    if (typeof val === 'string' && val.match(/{PFX}[a-z0-9]{8}/)) {
                         window.__fxss_findings.push({sink: 'jQuery.' + method, value: val});
                     }
                     return orig.apply(this, arguments);
@@ -109,7 +112,7 @@ const SINK_HOOK_SCRIPT: &str = r#"
     // Hook insertAdjacentHTML
     var origInsertAdjacentHTML = Element.prototype.insertAdjacentHTML;
     Element.prototype.insertAdjacentHTML = function(position, text) {
-        if (typeof text === 'string' && text.match(/fxss[a-z0-9]{8}/)) {
+        if (typeof text === 'string' && text.match(/{PFX}[a-z0-9]{8}/)) {
             window.__fxss_findings.push({sink: 'insertAdjacentHTML', value: text, element: this.tagName});
         }
         return origInsertAdjacentHTML.call(this, position, text);
@@ -121,7 +124,7 @@ const SINK_HOOK_SCRIPT: &str = r#"
         if (orig) {
             Element.prototype[method] = function() {
                 for (var i = 0; i < arguments.length; i++) {
-                    if (typeof arguments[i] === 'string' && arguments[i].match(/fxss[a-z0-9]{8}/)) {
+                    if (typeof arguments[i] === 'string' && arguments[i].match(/{PFX}[a-z0-9]{8}/)) {
                         window.__fxss_findings.push({sink: 'Element.' + method, value: arguments[i]});
                     }
                 }
@@ -135,7 +138,7 @@ const SINK_HOOK_SCRIPT: &str = r#"
         var orig = location[method];
         if (orig) {
             location[method] = function(url) {
-                if (typeof url === 'string' && url.match(/fxss[a-z0-9]{8}/)) {
+                if (typeof url === 'string' && url.match(/{PFX}[a-z0-9]{8}/)) {
                     window.__fxss_findings.push({sink: 'location.' + method, value: url});
                 }
                 return orig.call(location, url);
@@ -146,7 +149,7 @@ const SINK_HOOK_SCRIPT: &str = r#"
     // Hook window.open
     var origWindowOpen = window.open;
     window.open = function(url) {
-        if (typeof url === 'string' && url.match(/fxss[a-z0-9]{8}/)) {
+        if (typeof url === 'string' && url.match(/{PFX}[a-z0-9]{8}/)) {
             window.__fxss_findings.push({sink: 'window.open', value: url});
         }
         return origWindowOpen.apply(this, arguments);
@@ -155,7 +158,7 @@ const SINK_HOOK_SCRIPT: &str = r#"
     // Hook setAttribute for dangerous attributes (src, href, on*)
     var origSetAttribute = Element.prototype.setAttribute;
     Element.prototype.setAttribute = function(name, value) {
-        if (typeof value === 'string' && value.match(/fxss[a-z0-9]{8}/)) {
+        if (typeof value === 'string' && value.match(/{PFX}[a-z0-9]{8}/)) {
             var dangerous = ['src', 'href', 'action', 'formaction', 'data', 'srcdoc'];
             if (dangerous.indexOf(name.toLowerCase()) !== -1 || name.toLowerCase().startsWith('on')) {
                 window.__fxss_findings.push({sink: 'setAttribute(' + name + ')', value: value, element: this.tagName});
@@ -166,19 +169,30 @@ const SINK_HOOK_SCRIPT: &str = r#"
 })();
 "#;
 
+/// The sink-hook script for `canary_prefix` (already validated as
+/// `[a-z][a-z0-9]*`, so it is safe inside a JavaScript regex literal).
+pub fn sink_hook_script(canary_prefix: &str) -> String {
+    SINK_HOOK_SCRIPT_TEMPLATE.replace("{PFX}", canary_prefix)
+}
+
 pub struct DomScanner {
     browser: Option<Browser>,
     handler_handle: Option<JoinHandle<()>>,
     user_data_dir: Option<PathBuf>,
+    /// The sink-hook script, with the run's canary prefix already in its
+    /// matcher.
+    sink_script: String,
 }
 
 impl DomScanner {
-    pub async fn new() -> Self {
+    pub async fn new(canary_prefix: &str) -> Self {
+        let sink_script = sink_hook_script(canary_prefix);
         match launch_browser().await {
             Ok((browser, handler_handle, user_data_dir)) => Self {
                 browser: Some(browser),
                 handler_handle: Some(handler_handle),
                 user_data_dir: Some(user_data_dir),
+                sink_script,
             },
             Err(e) => {
                 warn!("Failed to launch headless browser: {}. DOM scanning disabled.", e);
@@ -186,6 +200,7 @@ impl DomScanner {
                     browser: None,
                     handler_handle: None,
                     user_data_dir: None,
+                    sink_script,
                 }
             }
         }
@@ -369,6 +384,9 @@ impl Scanner for DomScanner {
 
         let mut findings = Vec::new();
         let payloads = payload_engine.dom_payloads();
+        // The query-param name is a marker FastXSS sends, so it carries the
+        // run's prefix (decision e).
+        let param = payload_engine.canary_prefix();
 
         for gp in payloads.iter().take(8) {
             // Test via location.hash
@@ -380,9 +398,9 @@ impl Scanner for DomScanner {
 
             // Test via query parameter
             let search_url = if target.url.as_str().contains('?') {
-                format!("{}&fxss={}", target.url, gp.payload)
+                format!("{}&{}={}", target.url, param, gp.payload)
             } else {
-                format!("{}?fxss={}", target.url, gp.payload)
+                format!("{}?{}={}", target.url, param, gp.payload)
             };
             if let Some(finding) = self.test_url(browser, &search_url, &gp.canary, target, &gp.payload, "location.search").await {
                 findings.push(finding);
@@ -426,7 +444,7 @@ impl DomScanner {
             };
 
             // Inject sink monitoring script before page loads
-            let script_params = AddScriptToEvaluateOnNewDocumentParams::new(SINK_HOOK_SCRIPT.to_string());
+            let script_params = AddScriptToEvaluateOnNewDocumentParams::new(self.sink_script.clone());
             if page.execute(script_params).await.is_err() {
                 let _ = page.close().await;
                 return None;
@@ -504,7 +522,7 @@ impl DomScanner {
         tokio::time::timeout(Duration::from_secs(10), async {
             let page = browser.new_page("about:blank").await.ok()?;
 
-            let script_params = AddScriptToEvaluateOnNewDocumentParams::new(SINK_HOOK_SCRIPT.to_string());
+            let script_params = AddScriptToEvaluateOnNewDocumentParams::new(self.sink_script.clone());
             page.execute(script_params).await.ok()?;
 
             // Set window.name to payload, then navigate to target
@@ -566,7 +584,7 @@ impl DomScanner {
         tokio::time::timeout(Duration::from_secs(10), async {
             let page = browser.new_page("about:blank").await.ok()?;
 
-            let script_params = AddScriptToEvaluateOnNewDocumentParams::new(SINK_HOOK_SCRIPT.to_string());
+            let script_params = AddScriptToEvaluateOnNewDocumentParams::new(self.sink_script.clone());
             page.execute(script_params).await.ok()?;
 
             page.goto(target.url.as_str()).await.ok()?;
@@ -638,5 +656,20 @@ fn truncate(s: &str, max: usize) -> &str {
         s
     } else {
         &s[..max]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sink_matcher_uses_the_canary_prefix() {
+        let script = sink_hook_script("i7b7da811");
+        assert!(!script.contains("{PFX}"));
+        assert!(!script.contains("fxss[a-z0-9]"), "default-prefix matcher left");
+        let matchers = script.matches("/i7b7da811[a-z0-9]{8}/").count();
+        assert_eq!(matchers, SINK_HOOK_SCRIPT_TEMPLATE.matches("{PFX}").count());
+        assert!(matchers >= 10, "{matchers}");
     }
 }

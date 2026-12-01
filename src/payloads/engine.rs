@@ -1,8 +1,8 @@
-use rand::Rng;
 use std::path::Path;
 
+use crate::payloads::canary;
 use crate::payloads::encoder::{self, EncodingType};
-use crate::payloads::host::{DEFAULT_PAYLOAD_HOST, OAST_PLACEHOLDER};
+use crate::payloads::host::{BlindCallback, DEFAULT_PAYLOAD_HOST, OAST_PLACEHOLDER};
 use crate::payloads::store::PayloadStore;
 use crate::scanner::traits::HtmlContext;
 
@@ -11,6 +11,9 @@ pub struct PayloadEngine {
     /// Replaces `{{OAST}}` in payloads: `--oast-domain`, or
     /// `DEFAULT_PAYLOAD_HOST` without one (see `payloads::host`).
     payload_host: String,
+    /// Starts every canary and marker (`--canary-prefix`; see
+    /// `payloads::canary`).
+    canary_prefix: String,
 }
 
 #[derive(Debug, Clone)]
@@ -22,16 +25,33 @@ pub struct GeneratedPayload {
 }
 
 impl PayloadEngine {
-    pub fn new(custom_wordlist: Option<&Path>, oast_domain: Option<&str>) -> Self {
+    /// `canary_prefix` must already be valid (`canary::parse_canary_prefix`).
+    pub fn new(
+        custom_wordlist: Option<&Path>,
+        oast_domain: Option<&str>,
+        canary_prefix: &str,
+    ) -> Self {
         Self {
             store: PayloadStore::load(custom_wordlist),
             payload_host: oast_domain.unwrap_or(DEFAULT_PAYLOAD_HOST).to_string(),
+            canary_prefix: canary_prefix.to_string(),
         }
     }
 
     /// The host that `{{OAST}}` becomes in this engine's payloads.
     pub fn payload_host(&self) -> &str {
         &self.payload_host
+    }
+
+    /// The prefix every canary and marker starts with.
+    pub fn canary_prefix(&self) -> &str {
+        &self.canary_prefix
+    }
+
+    /// A fresh canary: the prefix and 8 random characters that add no brand
+    /// string.
+    pub fn canary(&self) -> String {
+        canary::new_canary(&self.canary_prefix)
     }
 
     /// Fills a payload template's placeholders.
@@ -41,17 +61,10 @@ impl PayloadEngine {
             .replace("{{CANARY}}", canary)
     }
 
-    pub fn generate_canary() -> String {
-        let mut rng = rand::thread_rng();
-        let chars: Vec<char> = "abcdefghijklmnopqrstuvwxyz0123456789".chars().collect();
-        let canary: String = (0..8).map(|_| chars[rng.gen_range(0..chars.len())]).collect();
-        format!("fxss{canary}")
-    }
-
     /// Generate a single canary-only probe to test if a parameter reflects at all.
     /// This is much cheaper than sending all payloads.
     pub fn reflection_probe(&self) -> GeneratedPayload {
-        let canary = Self::generate_canary();
+        let canary = self.canary();
         GeneratedPayload {
             canary: canary.clone(),
             payload: canary.clone(),
@@ -68,7 +81,7 @@ impl PayloadEngine {
         filtered
             .iter()
             .map(|p| {
-                let canary = Self::generate_canary();
+                let canary = self.canary();
                 let with_canary = self.fill(p, &canary);
                 GeneratedPayload {
                     canary,
@@ -99,7 +112,7 @@ impl PayloadEngine {
             .all_dom()
             .into_iter()
             .map(|p| {
-                let canary = Self::generate_canary();
+                let canary = self.canary();
                 let payload = self.fill(p, &canary);
                 GeneratedPayload {
                     canary,
@@ -111,21 +124,23 @@ impl PayloadEngine {
             .collect()
     }
 
-    pub fn blind_payloads(&self, callback_url: &str) -> Vec<GeneratedPayload> {
-        self.store
-            .all_blind()
-            .into_iter()
-            .map(|p| {
-                let canary = Self::generate_canary();
-                let payload = self.fill(&p.replace("{{CALLBACK}}", callback_url), &canary);
-                GeneratedPayload {
-                    canary,
-                    payload: payload.clone(),
-                    raw_payload: payload,
-                    encoding: EncodingType::None,
-                }
-            })
-            .collect()
+    /// The blind payload templates, in order. Fill each one per injection
+    /// with [`Self::blind_payload`], so every injection has its own canary.
+    pub fn blind_templates(&self) -> Vec<&str> {
+        self.store.all_blind()
+    }
+
+    /// A blind payload from `template` with a fresh canary, calling back to
+    /// `callback`.
+    pub fn blind_payload(&self, template: &str, callback: &BlindCallback) -> GeneratedPayload {
+        let canary = self.canary();
+        let payload = self.fill(&callback.fill(template, &canary), &canary);
+        GeneratedPayload {
+            canary,
+            payload: payload.clone(),
+            raw_payload: payload,
+            encoding: EncodingType::None,
+        }
     }
 
     fn select_payloads_for_context<'a>(
@@ -213,7 +228,7 @@ impl PayloadEngine {
             .all_waf_bypass()
             .into_iter()
             .map(|p| {
-                let canary = Self::generate_canary();
+                let canary = self.canary();
                 let payload = self.fill(p, &canary);
                 GeneratedPayload {
                     canary,
@@ -231,7 +246,7 @@ impl PayloadEngine {
             .all_mxss()
             .into_iter()
             .map(|p| {
-                let canary = Self::generate_canary();
+                let canary = self.canary();
                 let payload = self.fill(p, &canary);
                 GeneratedPayload {
                     canary,
@@ -251,7 +266,7 @@ impl PayloadEngine {
 
         // Take top 10 payloads, apply each chain
         for payload in base.iter().take(10) {
-            let canary = Self::generate_canary();
+            let canary = self.canary();
             let with_canary = self.fill(payload, &canary);
 
             for chain in &chains {
@@ -273,7 +288,7 @@ impl PayloadEngine {
         let mut result = Vec::new();
 
         for payload in base_payloads {
-            let canary = Self::generate_canary();
+            let canary = self.canary();
             let with_canary = self.fill(payload, &canary);
 
             for &encoding in &encodings {
@@ -294,6 +309,7 @@ impl PayloadEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::payloads::canary::DEFAULT_CANARY_PREFIX;
     use regex::Regex;
 
     const OAST: &str = "oast.example.com";
@@ -327,11 +343,16 @@ mod tests {
             ("waf_bypass", &s.waf_bypass),
             ("mxss", &s.mxss),
         ];
+        // Blind payloads call back under the engine's payload host: the OAST
+        // domain, or fastxss.invalid without one. (Without --oast-domain,
+        // main.rs skips blind scanning; the templates are checked anyway.)
+        let callback = BlindCallback {
+            domain: engine.payload_host().to_string(),
+        };
         let mut out = Vec::new();
         for (name, set) in sets {
             for template in set {
-                // Blind payloads take the operator's own callback URL.
-                let t = template.replace("{{CALLBACK}}", "http://callback.invalid:8844");
+                let t = callback.fill(template, "fxsstest0001");
                 out.push((name, engine.fill(&t, "fxsstest0001")));
             }
         }
@@ -354,7 +375,7 @@ mod tests {
 
     #[test]
     fn built_in_payloads_name_only_invalid_hosts_by_default() {
-        let engine = PayloadEngine::new(None, None);
+        let engine = PayloadEngine::new(None, None, DEFAULT_CANARY_PREFIX);
         assert_eq!(engine.payload_host(), DEFAULT_PAYLOAD_HOST);
         let mut external = 0;
         for (set, payload) in all_filled(&engine) {
@@ -375,7 +396,7 @@ mod tests {
 
     #[test]
     fn no_payload_names_a_registrable_example_domain_from_before() {
-        let engine = PayloadEngine::new(None, Some(OAST));
+        let engine = PayloadEngine::new(None, Some(OAST), DEFAULT_CANARY_PREFIX);
         for (set, payload) in all_filled(&engine) {
             for old in ["evil.com", "attacker.com"] {
                 assert!(!payload.contains(old), "{set}: {payload}");
@@ -385,7 +406,7 @@ mod tests {
 
     #[test]
     fn oast_domain_is_used_where_a_payload_loads_a_resource() {
-        let engine = PayloadEngine::new(None, Some(OAST));
+        let engine = PayloadEngine::new(None, Some(OAST), DEFAULT_CANARY_PREFIX);
         let mut oast_hosts = 0;
         for (set, payload) in all_filled(&engine) {
             for host in hosts_in(&payload) {
@@ -405,14 +426,14 @@ mod tests {
 
     #[test]
     fn stored_scan_sends_the_external_script_payload_with_its_canary() {
-        let engine = PayloadEngine::new(None, Some(OAST));
+        let engine = PayloadEngine::new(None, Some(OAST), DEFAULT_CANARY_PREFIX);
         let found = engine
             .stored_payloads(None)
             .into_iter()
             .any(|gp| gp.raw_payload == format!("<script src=//{}.{OAST}></script>", gp.canary));
         assert!(found);
 
-        let engine = PayloadEngine::new(None, None);
+        let engine = PayloadEngine::new(None, None, DEFAULT_CANARY_PREFIX);
         let found = engine.stored_payloads(None).into_iter().any(|gp| {
             gp.raw_payload
                 == format!(
@@ -424,13 +445,69 @@ mod tests {
     }
 
     #[test]
+    fn oast_blind_payloads_call_back_to_their_own_canary_under_the_oast_domain() {
+        let engine = PayloadEngine::new(None, Some(OAST), DEFAULT_CANARY_PREFIX);
+        let callback = BlindCallback {
+            domain: OAST.to_string(),
+        };
+        let templates = engine.blind_templates();
+        assert!(!templates.is_empty());
+        let mut canaries = std::collections::HashSet::new();
+        for template in templates {
+            let gp = engine.blind_payload(template, &callback);
+            assert!(canaries.insert(gp.canary.clone()), "canary reused");
+            assert!(!gp.payload.contains("{{"), "placeholder left in {}", gp.payload);
+            assert!(!gp.payload.contains("/c/"), "callback path left in {}", gp.payload);
+            let hosts = hosts_in(&gp.payload);
+            assert!(!hosts.is_empty(), "no callback host in {}", gp.payload);
+            for host in hosts {
+                assert_eq!(host, format!("{}.{OAST}", gp.canary), "{}", gp.payload);
+            }
+        }
+    }
+
+    #[test]
+    fn every_canary_starts_with_the_prefix() {
+        let prefix = "i7b7da811";
+        let engine = PayloadEngine::new(None, Some(OAST), prefix);
+        assert_eq!(engine.canary_prefix(), prefix);
+        let callback = BlindCallback {
+            domain: OAST.to_string(),
+        };
+        let mut all = vec![engine.reflection_probe()];
+        all.extend(engine.reflected_payloads_for_context(&HtmlContext::Plain));
+        all.extend(engine.reflected_payloads(None));
+        all.extend(engine.stored_payloads(None));
+        all.extend(engine.dom_payloads());
+        all.extend(engine.waf_bypass_payloads());
+        all.extend(engine.mxss_payloads());
+        all.extend(engine.chain_encoded_payloads(None));
+        for template in engine.blind_templates() {
+            all.push(engine.blind_payload(template, &callback));
+        }
+        let shape = Regex::new(&format!("^{prefix}[a-z0-9]{{8}}$")).unwrap();
+        for gp in &all {
+            assert!(shape.is_match(&gp.canary), "{}", gp.canary);
+            assert!(!gp.canary.contains("fxss"), "{}", gp.canary);
+        }
+        // Wherever a template has a canary, the payload carries the prefix,
+        // and no default-prefix marker is left.
+        for gp in &all {
+            if gp.raw_payload.contains(&gp.canary) {
+                assert!(gp.raw_payload.contains(prefix));
+            }
+            assert!(!gp.raw_payload.contains("fxss"), "{}", gp.raw_payload);
+        }
+    }
+
+    #[test]
     fn custom_wordlist_can_use_the_oast_placeholder() {
         let dir = std::env::temp_dir().join(format!("fastxss-wordlist-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("custom.txt");
         std::fs::write(&path, "# comment\n<img src=//{{OAST}}/{{CANARY}}.png>\n").unwrap();
 
-        let engine = PayloadEngine::new(Some(&path), Some(OAST));
+        let engine = PayloadEngine::new(Some(&path), Some(OAST), DEFAULT_CANARY_PREFIX);
         let found = engine
             .dom_payloads()
             .into_iter()

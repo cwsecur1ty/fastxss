@@ -141,7 +141,8 @@ pub struct Config {
     #[arg(long, help_heading = "Scanners")]
     pub disable_dom: bool,
 
-    /// Skip blind/OOB XSS
+    /// Skip blind/OOB XSS. Blind XSS runs only with --oast-domain: its
+    /// payloads call back to the OAST server, never to FastXSS
     #[arg(long, help_heading = "Scanners")]
     pub disable_blind: bool,
 
@@ -212,6 +213,21 @@ pub struct Config {
     )]
     pub oast_domain: Option<String>,
 
+    /// Prefix every canary and marker starts with [default: fxss]. 1-16
+    /// characters, a lowercase letter then lowercase letters or digits. An
+    /// orchestrator can pass its run token, so every marker-carrying request
+    /// can be attributed to the run
+    // The literal matches `canary::DEFAULT_CANARY_PREFIX`; a test below keeps
+    // them in step. clap runs the default through `value_parser` too.
+    #[arg(
+        long,
+        default_value = "fxss",
+        value_name = "PREFIX",
+        value_parser = crate::payloads::canary::parse_canary_prefix,
+        help_heading = "Advanced"
+    )]
+    pub canary_prefix: String,
+
     /// Custom XSS payload wordlist
     #[arg(long, help_heading = "Advanced")]
     pub wordlist: Option<PathBuf>,
@@ -224,19 +240,41 @@ pub struct Config {
     #[arg(long, default_value = "50", help_heading = "Advanced")]
     pub max_mined_params: usize,
 
-    /// Blind XSS callback port [default: 8844]
-    #[arg(long, default_value = "8844", help_heading = "Advanced")]
-    pub callback_port: u16,
-
-    /// External host for blind XSS callbacks
-    #[arg(long, help_heading = "Advanced")]
-    pub callback_host: Option<String>,
-
-    /// Blind callback wait time (seconds) [default: 10]
-    #[arg(long, default_value = "10", help_heading = "Advanced")]
-    pub blind_wait_secs: u64,
-
     /// Accept invalid TLS certificates
     #[arg(long, help_heading = "Advanced")]
     pub insecure: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn canary_prefix_default_matches_the_constant() {
+        assert_eq!(
+            Config::command()
+                .get_arguments()
+                .find(|a| a.get_id() == "canary_prefix")
+                .and_then(|a| a.get_default_values().first().cloned())
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            crate::payloads::canary::DEFAULT_CANARY_PREFIX
+        );
+    }
+
+    #[test]
+    fn config_parses_with_a_canary_prefix() {
+        let cfg = Config::parse_from([
+            "fastxss",
+            "--target",
+            "https://example.com",
+            "--canary-prefix",
+            "i7b7da811",
+        ]);
+        assert_eq!(cfg.canary_prefix, "i7b7da811");
+        let cfg = Config::parse_from(["fastxss", "--target", "https://example.com"]);
+        assert_eq!(cfg.canary_prefix, "fxss");
+    }
 }

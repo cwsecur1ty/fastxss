@@ -1,6 +1,5 @@
 #![allow(dead_code)]
 
-mod callback;
 mod config;
 mod crawler;
 mod credentials;
@@ -18,8 +17,6 @@ use tokio::sync::{mpsc, Mutex};
 use tracing::info;
 use tracing_subscriber::EnvFilter;
 
-use crate::callback::server::start_callback_server;
-use crate::callback::token::TokenTracker;
 use crate::config::{Config, OutputFormat};
 use crate::crawler::api_discovery::ApiDiscovery;
 use crate::crawler::graphql::GraphqlDiscovery;
@@ -28,6 +25,7 @@ use crate::crawler::spider::Spider;
 use crate::http::client::HttpClient;
 use crate::http::session::SessionManager;
 use crate::payloads::engine::PayloadEngine;
+use crate::payloads::host::{check_canary_fits, BlindCallback};
 use crate::reporter::finding::FindingCollection;
 use crate::reporter::terminal;
 use crate::scanner::blind::BlindScanner;
@@ -54,6 +52,16 @@ async fn main() -> Result<()> {
     {
         eprintln!("error: {e}");
         std::process::exit(2);
+    }
+
+    // The canary prefix is validated by clap; here check that a canary still
+    // fits under the OAST domain with this prefix (decision d/e). A usage
+    // error, before anything is sent.
+    if let Some(domain) = config.oast_domain.as_deref() {
+        if let Err(e) = check_canary_fits(&config.canary_prefix, domain) {
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
     }
 
     // Setup logging - filter out noisy chromiumoxide messages
@@ -93,7 +101,7 @@ async fn main() -> Result<()> {
     // WAF detection
     let waf_result = if config.waf_detect {
         println!("{} Detecting WAF...", "[*]".bright_blue());
-        let detector = WafDetector::new(http_client.clone());
+        let detector = WafDetector::new(http_client.clone(), &config.canary_prefix);
         let target_url = crate::utils::url::normalize_url(&config.target)?;
         let result = detector.detect(&target_url).await;
         if result.detected {
@@ -114,6 +122,7 @@ async fn main() -> Result<()> {
     let payload_engine = Arc::new(PayloadEngine::new(
         config.wordlist.as_deref(),
         config.oast_domain.as_deref(),
+        &config.canary_prefix,
     ));
 
     // Channels for findings
@@ -125,7 +134,7 @@ async fn main() -> Result<()> {
     // DOM scanner (optional) — wrapped in Mutex for shutdown access
     let dom_scanner: Option<Arc<Mutex<DomScanner>>> = if !config.disable_dom {
         println!("{} Initializing headless browser for DOM analysis...", "[*]".bright_blue());
-        Some(Arc::new(Mutex::new(DomScanner::new().await)))
+        Some(Arc::new(Mutex::new(DomScanner::new(&config.canary_prefix).await)))
     } else {
         None
     };
@@ -137,39 +146,30 @@ async fn main() -> Result<()> {
         ReflectedScanner::new()
     });
 
-    // Blind scanner + callback server (optional)
-    let mut callback_server_handle = None;
-    let blind_scanner: Option<Arc<BlindScanner>> = if !config.disable_blind {
-        let callback_host = config
-            .callback_host
-            .clone()
-            .unwrap_or_else(|| "127.0.0.1".to_string());
-        let scanner = Arc::new(BlindScanner::new(&callback_host, config.callback_port));
-        let token_map = scanner.token_map();
-        let tracker = Arc::new(TokenTracker::new(token_map));
-
-        let cb_tx = finding_tx.clone();
-        let cb_port = config.callback_port;
-        let cb_tracker = tracker.clone();
-
-        let handle = tokio::spawn(async move {
-            if let Err(e) = start_callback_server(cb_port, cb_tracker, cb_tx).await {
-                // Ignore "address in use" on shutdown
-                if !e.to_string().contains("address") {
-                    eprintln!("Callback server error: {}", e);
-                }
-            }
-        });
-        callback_server_handle = Some(handle);
-
-        println!(
-            "{} Callback server started on port {}",
-            "[*]".bright_blue(),
-            config.callback_port.to_string().bright_yellow()
-        );
-
-        Some(scanner)
+    // Blind scanner (optional). Blind payloads call back to the run's OAST
+    // server, `//<canary>.<oast-domain>`; the orchestrator polls it and
+    // matches callbacks by canary, using the report's `blind_injections`.
+    // FastXSS has no listener of its own (decision 6, Cameron, 2026-12-01),
+    // so without --oast-domain there's nowhere to call back to, and blind
+    // scanning is skipped.
+    let blind_scanner: Option<Arc<BlindScanner>> = if config.disable_blind {
+        None
+    } else if let Some(domain) = config.oast_domain.clone() {
+        if !quiet {
+            println!(
+                "{} Blind XSS via the OAST server {}",
+                "[*]".bright_blue(),
+                domain.bright_yellow()
+            );
+        }
+        Some(Arc::new(BlindScanner::new(BlindCallback { domain })))
     } else {
+        if !quiet {
+            println!(
+                "{} Blind XSS skipped: it needs --oast-domain",
+                "[*]".bright_blue()
+            );
+        }
         None
     };
 
@@ -289,6 +289,9 @@ async fn main() -> Result<()> {
     let scan_semaphore = Arc::new(tokio::sync::Semaphore::new(config.concurrency.min(10)));
     let pages_scanned = Arc::new(std::sync::atomic::AtomicU64::new(0));
     let scan_dom_scanner = dom_scanner.clone();
+    // Clone the blind scanner into the scan task; the original stays here so
+    // we can read its recorded injections for the report after the scan.
+    let scan_blind_scanner = blind_scanner.clone();
     let progress = Arc::new(terminal::create_progress_bar());
 
     // Clone for post-scan discovery phase
@@ -299,6 +302,7 @@ async fn main() -> Result<()> {
     let scan_handle = tokio::spawn({
         let pages_scanned = pages_scanned.clone();
         let dom_scanner = scan_dom_scanner;
+        let blind_scanner = scan_blind_scanner;
         let progress = progress.clone();
         async move {
             let mut page_handles = Vec::new();
@@ -475,9 +479,16 @@ async fn main() -> Result<()> {
         let concurrency = config.concurrency;
         let wordlist = config.param_wordlist.clone();
         let max_mined = config.max_mined_params;
+        let canary_prefix = config.canary_prefix.clone();
 
         discovery_handles.push(tokio::spawn(async move {
-            let miner = ParamMiner::new(client.clone(), concurrency, wordlist.as_deref(), max_mined);
+            let miner = ParamMiner::new(
+                client.clone(),
+                concurrency,
+                wordlist.as_deref(),
+                max_mined,
+                &canary_prefix,
+            );
             let mined = miner.mine(&url).await;
             if mined.is_empty() {
                 return Vec::new();
@@ -570,9 +581,10 @@ async fn main() -> Result<()> {
         let client = discovery_client.clone();
         let engine = discovery_engine.clone();
         let url = target_url.clone();
+        let canary_prefix = config.canary_prefix.clone();
 
         discovery_handles.push(tokio::spawn(async move {
-            let crlf = CrlfScanner::new();
+            let crlf = CrlfScanner::new(&canary_prefix);
             let probe = crate::scanner::traits::CrawlResult {
                 url: url.clone(),
                 method: "GET".to_string(),
@@ -605,21 +617,6 @@ async fn main() -> Result<()> {
 
     // Drop finding_tx so receiver can finish
     drop(finding_tx);
-
-    // Wait for blind XSS callbacks
-    if !config.disable_blind && config.blind_wait_secs > 0 {
-        println!(
-            "\n{} Waiting {} seconds for blind XSS callbacks...",
-            "[*]".bright_blue(),
-            config.blind_wait_secs.to_string().bright_yellow()
-        );
-        tokio::time::sleep(std::time::Duration::from_secs(config.blind_wait_secs)).await;
-    }
-
-    // Abort the callback server so its finding_tx drops and the receiver can finish
-    if let Some(handle) = callback_server_handle {
-        handle.abort();
-    }
 
     // Collect all findings (with optional real-time JSON streaming)
     let json_stream_path = config.json_stream.clone();
@@ -654,6 +651,12 @@ async fn main() -> Result<()> {
     let collection = collection_handle.await?;
     let finding_count = collection.count();
 
+    // Every blind injection, for the report's `blind_injections` field.
+    let blind_injections = match blind_scanner {
+        Some(ref scanner) => scanner.injections().await,
+        None => Vec::new(),
+    };
+
     // Print summary (unless quiet)
     if !quiet {
         terminal::print_summary(&collection, scan_start.elapsed());
@@ -663,7 +666,7 @@ async fn main() -> Result<()> {
     if let Some(ref output_path) = config.output_file {
         match config.output_format {
             OutputFormat::Json => {
-                reporter::json::write_json_report(&collection, output_path)?;
+                reporter::json::write_json_report(&collection, &blind_injections, output_path)?;
                 if !quiet {
                     println!(
                         "{} JSON report written to {}",
@@ -690,7 +693,7 @@ async fn main() -> Result<()> {
 
     // In quiet+json mode with no output file, write JSON to stdout
     if quiet && config.output_file.is_none() && matches!(config.output_format, OutputFormat::Json) {
-        let json = serde_json::to_string_pretty(collection.as_slice())?;
+        let json = reporter::json::to_json_string(&collection, &blind_injections)?;
         println!("{}", json);
     }
 

@@ -34,11 +34,17 @@ impl WafResult {
 
 pub struct WafDetector {
     client: HttpClient,
+    /// The probe parameter name, `<canary-prefix>waftest`: a marker FastXSS
+    /// sends, so it carries the run's prefix (decision e).
+    probe_param: String,
 }
 
 impl WafDetector {
-    pub fn new(client: HttpClient) -> Self {
-        Self { client }
+    pub fn new(client: HttpClient, canary_prefix: &str) -> Self {
+        Self {
+            client,
+            probe_param: format!("{canary_prefix}waftest"),
+        }
     }
 
     /// Detect WAF by sending a known-bad payload and analyzing the response
@@ -50,7 +56,7 @@ impl WafDetector {
         }
 
         // Phase 2: Send a malicious payload and check if it's blocked
-        let test_url = set_query_param(target_url, "fxsswaftest", "<script>alert(1)</script>");
+        let test_url = set_query_param(target_url, &self.probe_param, "<script>alert(1)</script>");
         match self.client.get(test_url.as_str()).await {
             Ok(resp) => {
                 let status = resp.status().as_u16();

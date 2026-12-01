@@ -36,7 +36,7 @@ All scanners implement `scanner::traits::Scanner` (`async fn scan(&self, target,
 - `ReflectedScanner` — probe-first: sends a canary, skips the param if it never reflects, then picks context-aware payloads from `PayloadEngine`. When constructed via `with_dom_verifier`, high-severity findings are re-run in a headless browser to upgrade confidence to `Confirmed`.
 - `StoredScanner` — injects via POST forms, then re-fetches linked pages to detect persistence. Uses rotating field tokens to avoid false positives from reflected echoes on the submit response itself.
 - `DomScanner` — drives chromiumoxide, installs 15+ JS sink hooks, and correlates taint from sources (`location.hash`, `document.referrer`, …) to sinks.
-- `BlindScanner` — embeds unique per-injection tokens; matched against hits recorded by the `callback::server` axum server (`TokenTracker` maps token → original injection context).
+- `BlindScanner` — embeds a unique canary per injection and calls back to `<canary>.<oast-domain>`; it runs only with `--oast-domain`. FastXSS has no callback listener: the orchestrator polls its OAST server and matches callbacks to the report's `blind_injections` by canary. Blind templates may only prove execution (one callback, nothing read from the page or the visitor); the tests in `payloads/store.rs` enforce it.
 - `CrlfScanner`, `WafDetector`, `csp` analysis — auxiliary checks invoked from the post-scan phase or at startup.
 
 Key types in `scanner/traits.rs`: `CrawlResult`, `InjectionPoint` (+ `ParamLocation`), `HtmlContext` (drives context-aware payload selection — `ScriptBlock`, `AttributeValue`, `TemplateLiteral`, `SvgContext`, `UnquotedAttributeValue`, etc.), `Finding`, `Severity`, `Confidence`.
